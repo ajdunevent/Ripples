@@ -1,0 +1,98 @@
+mod accounts;
+mod autostart;
+mod config;
+mod dbus;
+mod log;
+mod login;
+mod notify;
+mod policy;
+mod push;
+mod service;
+mod stall;
+mod tray;
+mod watch;
+
+use std::rc::Rc;
+
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("ripples-daemon [--replace] [--debug]");
+        return;
+    }
+    let debug = args.iter().any(|a| a == "--debug") || std::env::var_os("RIPPLES_DEBUG").is_some();
+    let replace = args.iter().any(|a| a == "--replace");
+
+    let main_loop = glib::MainLoop::new(None, false);
+    let ctx = glib::MainContext::default();
+    let bus = match ctx.block_on(gio::bus_get_future(gio::BusType::Session)) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("no session bus: {e}");
+            std::process::exit(1);
+        }
+    };
+    let log = Rc::new(log::Log::open(&config::data_dir().join("logs"), debug));
+    log.info(concat!("ripples-daemon ", env!("CARGO_PKG_VERSION"), " starting"));
+    stall::watch(&log);
+
+    let svc = service::Service::new(bus.clone(), log.clone());
+    {
+        let (ml, bus) = (main_loop.clone(), bus.clone());
+        svc.set_quit_handler(move || {
+            let _ = bus.emit_signal(None, dbus::OBJECT_PATH, dbus::INTERFACE, "Quitting", None);
+            let _ = bus.flush_sync(gio::Cancellable::NONE);
+            ml.quit();
+        });
+    }
+    let _registration = match dbus::export(&bus, svc.clone(), main_loop.clone()) {
+        Ok(r) => r,
+        Err(e) => {
+            log.info(format!("D-Bus export failed: {e}"));
+            std::process::exit(1);
+        }
+    };
+
+    let mut flags = gio::BusNameOwnerFlags::ALLOW_REPLACEMENT | gio::BusNameOwnerFlags::DO_NOT_QUEUE;
+    if replace {
+        flags |= gio::BusNameOwnerFlags::REPLACE;
+    }
+    let started = Rc::new(std::cell::Cell::new(false));
+    let _owner = {
+        let (svc, log, ml, started) = (svc.clone(), log.clone(), main_loop.clone(), started.clone());
+        let (log2, ml2) = (log.clone(), main_loop.clone());
+        gio::bus_own_name_on_connection(
+            &bus,
+            dbus::BUS_NAME,
+            flags,
+            move |_, _| {
+                if !started.replace(true) {
+                    log.info("bus name acquired");
+                    svc.restart();
+                    svc.apply_autostart(false);
+                }
+                let _ = &ml;
+            },
+            move |_, _| {
+                log2.info("another ripples-daemon owns the bus name; exiting");
+                ml2.quit();
+            },
+        )
+    };
+
+    {
+        let ml = main_loop.clone();
+        glib_unix::unix_signal_add_local(15, move || {
+            ml.quit();
+            glib::ControlFlow::Break
+        });
+        let ml = main_loop.clone();
+        glib_unix::unix_signal_add_local(2, move || {
+            ml.quit();
+            glib::ControlFlow::Break
+        });
+    }
+    main_loop.run();
+    log.info("ripples-daemon stopped");
+}

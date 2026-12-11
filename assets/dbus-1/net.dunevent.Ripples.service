@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=net.dunevent.Ripples
+Exec=/app/bin/ripples --gapplication-service

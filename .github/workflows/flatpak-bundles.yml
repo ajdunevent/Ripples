@@ -1,0 +1,119 @@
+name: Flatpak bundles
+
+# Flatpak bundles for both architectures after every push, to install on a
+# phone or a computer: only in the development repository, whose name ends
+# in "-dev" (GitHub compares without case, so "Ripples-Dev" counts). Each
+# architecture builds natively; the arm64 runner is available to private
+# repositories too.
+#
+# Each push's bundles are kept as the run's artifacts. A push to next also
+# publishes them as a pre-release, tagged dev-<UTC date>-<commit>: not a
+# version tag (v*), so the FrogPak releaser never acts on it, and ponds
+# ignore pre-releases. The newest 10 are kept.
+on:
+  push:
+    # Branches only: not the dev-… tags this makes.
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push replaces a build still running for the same branch.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    if: endsWith(github.repository, '-dev')
+    name: Flatpak (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      # The runner's disk is nearly full of preinstalled SDKs we don't use;
+      # mount them so the first step can delete them.
+      options: >-
+        --privileged
+        -v /usr/local/lib/android:/host/android
+        -v /usr/share/dotnet:/host/dotnet
+        -v /opt/hostedtoolcache:/host/toolcache
+    steps:
+      - name: Free disk space
+        run: |
+          rm -rf /host/android/* /host/dotnet/* /host/toolcache/*
+          df -h /
+      # As in CI: the image's runtime can only be updated from a copy in the
+      # container's writable layer.
+      - name: Make the Flatpak installation updatable
+        run: |
+          cp -a /var/lib/flatpak /var/lib/flatpak.copy
+          rm -rf /var/lib/flatpak
+          mv /var/lib/flatpak.copy /var/lib/flatpak
+          flatpak update -y --noninteractive
+      - uses: actions/checkout@v4
+      # Uploads the bundle as this run's artifact, ripples-<arch>.flatpak
+      # (the action adds the architecture).
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@v6
+        with:
+          bundle: ripples.flatpak
+          manifest-path: build-aux/net.dunevent.Ripples.json
+          arch: ${{ matrix.arch }}
+          cache-key: flatpak-builder-${{ matrix.arch }}-${{ github.sha }}
+
+  prerelease:
+    name: Development pre-release
+    needs: bundle
+    if: github.event_name == 'push' && github.ref == 'refs/heads/next' && endsWith(github.repository, '-dev')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      KEEP: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      # Each artifact (ripples-<arch>.flatpak) is a folder holding the bundle.
+      - name: Name the bundles by architecture
+        run: |
+          mkdir out
+          for dir in artifacts/ripples-*.flatpak; do
+            arch=$(basename "$dir" .flatpak)
+            arch=${arch#ripples-}
+            cp "$dir"/*.flatpak "out/ripples-$arch.flatpak"
+          done
+          ls -l out
+      - name: Publish the pre-release
+        run: |
+          short=${GITHUB_SHA::7}
+          day=$(date -u +%Y%m%d)
+          tag="dev-$day-$short"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            # This commit's run again: newer bundles in place of the old.
+            gh release upload "$tag" out/*.flatpak --clobber
+          else
+            gh release create "$tag" out/*.flatpak \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "Development build $(date -u +%Y-%m-%d) ($short)" \
+              --notes "Built from $GITHUB_SHA on next. For testing: not a release; ponds ignore it."
+          fi
+      - name: Keep the newest ${{ env.KEEP }}
+        run: |
+          gh release list --limit 500 --json tagName,createdAt \
+            --jq "[.[] | select(.tagName | startswith(\"dev-\"))] | sort_by(.createdAt) | reverse | .[$KEEP:] | .[].tagName" |
+          while read -r old; do
+            echo "Removing $old"
+            gh release delete "$old" --cleanup-tag --yes
+          done

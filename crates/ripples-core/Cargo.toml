@@ -1,0 +1,17 @@
+[package]
+name = "ripples-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ripples-ipc = { path = "../ripples-ipc" }
+glib.workspace = true
+gio.workspace = true
+soup3.workspace = true
+quick-xml.workspace = true
+xxhash-rust.workspace = true
+zeroize.workspace = true
+rusqlite.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=net.dunevent.Ripples.Daemon
+Exec=/app/bin/ripples-daemon

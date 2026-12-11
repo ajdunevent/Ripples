@@ -8,3 +8,4 @@ Icon=net.dunevent.Ripples
 Terminal=false
 Categories=Network;FileTransfer;
 StartupNotify=true
+DBusActivatable=true

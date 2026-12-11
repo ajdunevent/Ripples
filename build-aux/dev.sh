@@ -6,7 +6,8 @@
 # then writes .flatpak bundles to dist/ and/or installs the build for the
 # current user. Ripples has no bundled libraries, so the SDK is set up once
 # per architecture (and again when the manifest changes) and Ripples itself
-# is compiled with Cargo inside it; only changed code is rebuilt. Crates
+# (the window and the background daemon) is compiled with Cargo inside it;
+# only changed code is rebuilt. Crates
 # download into a cache shared by both architectures; compiled output is
 # kept per architecture and per profile. A Flatpak bundle holds one
 # architecture, so "Both" writes one file per architecture. The aarch64
@@ -22,7 +23,7 @@ cd "$(dirname "$0")/.."
 APP_ID=net.dunevent.Ripples
 MANIFEST=build-aux/$APP_ID.json
 MODULE=ripples
-BINARY=ripples
+BINARIES=(ripples ripples-daemon)
 RUNTIME_REPO=https://dl.flathub.org/repo/flathub.flatpakrepo
 DIST=dist
 
@@ -170,11 +171,16 @@ build_app() {
         --env=CARGO_TERM_COLOR=always
         "${profile_env[@]}" "$state/build")
     echo "==> Compiling $arch ($variant)"
-    "${sdk_shell[@]}" cargo build --profile "$profile"
+    "${sdk_shell[@]}" cargo build --profile "$profile" --bin ripples --bin ripples-daemon
     # shellcheck disable=SC2016 # $1 expands inside the sandbox.
     "${sdk_shell[@]}" sh -c '
         set -e
-        install -Dm755 "$1/'"$BINARY"'" /app/bin/'"$BINARY"'
+        for bin in '"${BINARIES[*]}"'; do
+            install -Dm755 "$1/$bin" /app/bin/$bin
+        done
+        for service in assets/dbus-1/*.service; do
+            install -Dm644 "$service" /app/share/dbus-1/services/"$(basename "$service")"
+        done
         install -Dm644 assets/'"$APP_ID"'.desktop /app/share/applications/'"$APP_ID"'.desktop
         install -Dm644 assets/icons/app/'"$APP_ID"'.svg /app/share/icons/hicolor/scalable/apps/'"$APP_ID"'.svg
         install -Dm644 assets/icons/app/'"$APP_ID"'-symbolic.svg /app/share/icons/hicolor/symbolic/apps/'"$APP_ID"'-symbolic.svg
@@ -206,7 +212,10 @@ make_bundle() {
     done < <(manifest_value cleanup)
     # Debug info makes the bundle several times larger and slow to compress.
     rm -rf "$finish"/files/lib/debug
-    flatpak build "$finish" strip --strip-debug /app/bin/"$BINARY"
+    local bin
+    for bin in "${BINARIES[@]}"; do
+        flatpak build "$finish" strip --strip-debug /app/bin/"$bin"
+    done
 
     local finish_args
     mapfile -t finish_args < <(manifest_value finish-args)

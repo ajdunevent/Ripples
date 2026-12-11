@@ -15,6 +15,7 @@
         "--device=dri",
         "--filesystem=home",
         "--talk-name=org.gnome.OnlineAccounts",
+        "--talk-name=org.gnome.Settings",
         "--talk-name=org.kde.StatusNotifierWatcher",
         "--own-name=org.kde.*",
         "--system-talk-name=org.freedesktop.UPower"
@@ -33,8 +34,11 @@
             "name": "ripples",
             "buildsystem": "simple",
             "build-commands": [
-                "cargo build --release",
+                "cargo build --release --bin ripples --bin ripples-daemon",
                 "install -Dm755 target/release/ripples /app/bin/ripples",
+                "install -Dm755 target/release/ripples-daemon /app/bin/ripples-daemon",
+                "install -Dm644 assets/dbus-1/net.dunevent.Ripples.service /app/share/dbus-1/services/net.dunevent.Ripples.service",
+                "install -Dm644 assets/dbus-1/net.dunevent.Ripples.Daemon.service /app/share/dbus-1/services/net.dunevent.Ripples.Daemon.service",
                 "install -Dm644 assets/net.dunevent.Ripples.desktop /app/share/applications/net.dunevent.Ripples.desktop",
                 "install -Dm644 assets/net.dunevent.Ripples.metainfo.xml /app/share/metainfo/net.dunevent.Ripples.metainfo.xml",
                 "install -Dm644 assets/icons/app/net.dunevent.Ripples.svg /app/share/icons/hicolor/scalable/apps/net.dunevent.Ripples.svg",

@@ -77,6 +77,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.0" date="2026-12-11">
+      <description>
+        <p>Syncing now runs in a separate background service, independent of the window.</p>
+        <ul>
+          <li>Large deletions wait for your review before anything is removed</li>
+          <li>Desktop notifications for conflicts, deletions, sign-in problems, connection issues, and Nextcloud server notifications</li>
+          <li>Status shown in the desktop's background apps list</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.3" date="2026-11-07">
       <description>
         <p>Folder moves and a tidier Session tab.</p>
