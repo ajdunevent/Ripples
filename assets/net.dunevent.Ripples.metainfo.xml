@@ -20,13 +20,13 @@
     </p>
     <ul>
       <li>Sign in with Nextcloud's login flow, or use an account from GNOME Online Accounts</li>
-      <li>Several folder pairs per account, each two-way, upload only or download only</li>
+      <li>Several folder pairs per account, each two-way, upload only, or download only</li>
       <li>Changes noticed at once on your device, and on the server when it supports push</li>
       <li>Renames and moves are replayed instead of uploaded again, and every transfer is atomic</li>
       <li>Conflicts shown with both versions' details and four ways to resolve them</li>
-      <li>Exclusion patterns, excluded folders, .no-sync files and a file size limit</li>
+      <li>Exclusion patterns, excluded folders, .no-sync files, and a file size limit</li>
       <li>Optional pausing on metered connections and in power saver mode</li>
-      <li>Tray icon, start at login and syncing in the background</li>
+      <li>Tray icon, start at login, and syncing in the background</li>
     </ul>
   </description>
   <launchable type="desktop-id">net.dunevent.Ripples.desktop</launchable>

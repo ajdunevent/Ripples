@@ -32,7 +32,7 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 
 ### Change detection
 
-- Local changes detected through inotify (GFileMonitor)
+- Local changes detected through inotify
 - Nextcloud notify_push used for instant remote change notification when the server supports it
 - A cheap root-ETag check skips full crawls when nothing changed on the server where supported (Nextcloud and ownCloud)
 - Polling and full crawls as fallback and for WebDAV
@@ -40,7 +40,6 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 ### Correctness
 
 - Files that look changed on both sides are compared by content hash (XXH3)
-- Large files hashed in parallel 128 MiB chunks using HTTP range requests
 - Local renames and moves detected by inode and replayed as a remote move instead of a delete and re-upload
 - Transfers are atomic: Downloads write a temporary file then rename it, and uploads write a temporary remote object then WebDAV MOVE it into place
 - Large uploads use the Nextcloud chunking API when the server supports it
@@ -69,8 +68,8 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 ### Desktop integration
 
 - Optional System tray icon (SNI)
-- Optional launch at login, started hidden with `--hidden`
-- Runs in background unless quit from menu or Ctrl+Q
+- Optional launch at login, starting only the background service
+- Syncs in the background, with or without the window, until quit from the menu
 
 <p>
   <img src="docs/screenshots/tray.png" alt="System tray icon showing menu">
@@ -87,7 +86,6 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 ## Limitations
 
 - Only one active account is allowed at a time
-- Interrupted transfers restart from the beginning
 - POSIX permissions other than the executable bit are not synced
 - Excluded-folder rules are exact paths and do not follow a rename
 - Sync Connections cannot nest or overlap
@@ -113,4 +111,4 @@ These were not the original approximations but Claude expressed that some were "
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE). The bundled tray icons are from the [MoreWaita](https://github.com/somepaulo/MoreWaita) icon theme (GPL-3.0).
+GPL-3.0-or-later. See [LICENSE](LICENSE). The bundled tray icons are from the [MoreWaita](https://github.com/somepaulo/MoreWaita) icon theme (GPL-3.0). The bundled interface icons are from the [Adwaita](https://gitlab.gnome.org/GNOME/adwaita-icon-theme) icon theme (LGPL-3.0 or CC BY-SA 3.0) and the [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit) (CC0); see [assets/icons/ui/COPYING](assets/icons/ui/COPYING).
