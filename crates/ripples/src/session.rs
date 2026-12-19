@@ -427,7 +427,6 @@ pub fn about(parent: &impl IsA<gtk::Widget>) {
         .version(env!("CARGO_PKG_VERSION"))
         .comments("An adaptive Nextcloud sync client built for GNOME Shell and Phosh")
         .developer_name("Ripples contributors")
-        .developers(["AJ Dunevent"])
         .website("https://dev.dunevent.net/aj/Ripples")
         .issue_url("https://dev.dunevent.net/aj/Ripples/issues")
         .license_type(gtk::License::Gpl30)
