@@ -77,6 +77,15 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.1" date="2026-12-19">
+      <description>
+        <p>Small fixes to About and the store listing.</p>
+        <ul>
+          <li>About no longer lists individual developers</li>
+          <li>Punctuation fixes in the description</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-11">
       <description>
         <p>Syncing now runs in a separate background service, independent of the window.</p>
