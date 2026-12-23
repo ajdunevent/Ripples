@@ -65,20 +65,24 @@ impl Notifier {
         let backend = Backend::detect();
         let ids: Rc<RefCell<HashMap<String, u32>>> = Rc::default();
         let sub = match backend {
-            Backend::Portal => bus.subscribe_to_signal(
-                Some(PORTAL_SERVICE),
-                Some(PORTAL_IFACE),
-                Some("ActionInvoked"),
-                Some(PORTAL_PATH),
-                None,
-                gio::DBusSignalFlags::NONE,
-                move |sig| {
-                    let key: Option<String> = sig.parameters.child_value(0).get();
-                    if let Some(k) = key {
-                        on_activate(&k);
-                    }
-                },
-            ),
+            Backend::Portal => {
+                let map = ids.clone();
+                bus.subscribe_to_signal(
+                    Some(PORTAL_SERVICE),
+                    Some(PORTAL_IFACE),
+                    Some("ActionInvoked"),
+                    Some(PORTAL_PATH),
+                    None,
+                    gio::DBusSignalFlags::NONE,
+                    // The portal's signal also reaches other apps' clicks, so only keys shown here count.
+                    move |sig| {
+                        let key: Option<String> = sig.parameters.child_value(0).get();
+                        if let Some(k) = key.filter(|k| map.borrow().contains_key(k)) {
+                            on_activate(&k);
+                        }
+                    },
+                )
+            }
             Backend::Fdo => {
                 let map = ids.clone();
                 bus.subscribe_to_signal(Some(FDO_SERVICE), Some(FDO_IFACE), Some("ActionInvoked"), Some(FDO_PATH), None, gio::DBusSignalFlags::NONE, move |sig| {

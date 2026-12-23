@@ -77,6 +77,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.2" date="2026-12-23">
+      <description>
+        <p>Clicking another app's notification no longer opens Ripples.</p>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-19">
       <description>
         <p>Small fixes to About and the store listing.</p>
