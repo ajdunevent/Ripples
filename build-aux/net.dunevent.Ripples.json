@@ -18,7 +18,8 @@
         "--talk-name=org.gnome.Settings",
         "--talk-name=org.kde.StatusNotifierWatcher",
         "--own-name=org.kde.*",
-        "--system-talk-name=org.freedesktop.UPower"
+        "--system-talk-name=org.freedesktop.UPower",
+        "--system-talk-name=org.freedesktop.NetworkManager"
     ],
     "build-options": {
         "append-path": "/usr/lib/sdk/rust-stable/bin",

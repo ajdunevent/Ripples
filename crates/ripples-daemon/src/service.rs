@@ -15,6 +15,7 @@ use crate::accounts::{self, Kind};
 use crate::config::{data_dir, AppConfig, CustomExcludePatterns, SyncConnection};
 use crate::log::Log;
 use crate::policy::{self, Policy};
+use crate::route;
 use crate::push::{Push, PushEvent};
 use crate::watch::{Change, Watcher};
 
@@ -96,7 +97,10 @@ fn background_message(s: &Status) -> String {
         "error" => "Can't connect to the server".into(),
         "paused" => "Paused".into(),
         "offline" => "Waiting for a network connection".into(),
-        "held" if s.reason.as_deref().is_some_and(|r| r.contains("metered")) => "Paused on a metered connection".into(),
+        "held" if s.reason.as_deref().is_some_and(|r| r.contains("metered")) => match network_name(s.reason.as_deref()) {
+            Some(n) => format!("Paused on a metered connection ({n})"),
+            None => "Paused on a metered connection".into(),
+        },
         "held" => "Paused in power saver mode".into(),
         "syncing" => "Syncing".into(),
         _ if issues > 0 => count(issues, "sync issue", "sync issues"),
@@ -105,6 +109,11 @@ fn background_message(s: &Status) -> String {
 }
 
 type ChoiceWaiter = futures_channel::oneshot::Sender<Result<&'static str, String>>;
+
+/// The connection name a metered hold reason ends with, in parentheses.
+fn network_name(reason: Option<&str>) -> Option<&str> {
+    reason?.strip_suffix(')')?.rsplit_once(" (").map(|(_, n)| n)
+}
 
 fn under_or_at(p: &str, dir: &str) -> bool {
     dir.is_empty() || p == dir || p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
@@ -262,6 +271,8 @@ pub struct Service {
     notify_links: Rc<RefCell<std::collections::HashMap<String, String>>>,
     /// Set while the server can't be reached although the device is online.
     unreachable_since: Cell<Option<std::time::Instant>>,
+    /// Metered state of the device the server is reached over, when NetworkManager knows it.
+    route: RefCell<Option<route::Route>>,
 }
 
 fn now_unix() -> i64 {
@@ -320,6 +331,7 @@ impl Service {
                 notify_seen: Cell::new(i64::MAX),
                 notify_links: Rc::default(),
                 unreachable_since: Cell::new(None),
+                route: RefCell::default(),
             }
         });
         let w = Rc::downgrade(&svc);
@@ -340,6 +352,7 @@ impl Service {
                         p.reconnect_now();
                     }
                 }
+                s.refresh_route();
                 s.kick_all();
                 s.emit_status();
             }
@@ -687,9 +700,37 @@ impl Service {
         if self.user_paused.get() {
             return Some("paused".into());
         }
-        let c = self.policy.borrow().as_ref()?.conditions();
+        let mut c = self.policy.borrow().as_ref()?.conditions();
+        let route = self.route.borrow().clone();
+        if let Some(r) = &route {
+            c.metered = r.metered;
+        }
         let cfg = self.config.borrow();
-        policy::hold_reason(c, cfg.pause_on_metered, cfg.pause_on_power_save_mode).map(str::to_string)
+        let why = policy::hold_reason(c, cfg.pause_on_metered, cfg.pause_on_power_save_mode)?;
+        Some(match route {
+            Some(r) if c.metered && why.contains("metered") && !r.name.is_empty() => format!("{why} ({})", r.name),
+            _ => why.to_string(),
+        })
+    }
+
+    /// Rechecks which device reaches the server; a change lifts or sets a metered hold.
+    fn refresh_route(&self) {
+        let Some(peer) = self.client.borrow().as_ref().and_then(|c| c.peer()) else { return };
+        let me = self.me();
+        glib::spawn_future_local(async move {
+            let Ok(sys) = gio::bus_get_future(gio::BusType::System).await else { return };
+            let r = route::check(&sys, peer).await;
+            if *me.route.borrow() == r {
+                return;
+            }
+            me.log.info(match &r {
+                Some(r) => format!("server reached over {} ({})", if r.name.is_empty() { "an unnamed connection" } else { &r.name }, if r.metered { "metered" } else { "not metered" }),
+                None => "server route unknown to NetworkManager; using the system's metered state".to_string(),
+            });
+            *me.route.borrow_mut() = r;
+            me.kick_all();
+            me.emit_status();
+        });
     }
 
     /// Tears down and rebuilds everything that depends on config or credentials.
@@ -745,6 +786,7 @@ impl Service {
                 }
                 *self.account.borrow_mut() = AccountState::Ready { label, info: Box::new(info) };
                 *self.client.borrow_mut() = Some(client.clone());
+                self.refresh_route();
                 for c in config.active_connections() {
                     match self.make_conn(c, &client, &names, chunk_max, &config) {
                         Ok(conn) => {
@@ -1112,6 +1154,7 @@ impl Service {
     fn after_round(&self, c: &Rc<Conn>, r: Report) {
         let name = &c.cfg.name;
         ripples_core::activity::set(format!("finishing a round for {name}"));
+        self.refresh_route();
         for (dir, names) in &r.remote_no_sync {
             self.watcher.set_remote_no_sync(&c.cfg.id, dir, names.clone());
         }
@@ -1685,6 +1728,7 @@ mod tests {
         assert_eq!(background_message(&st("held", Some("paused on a metered network"))), "Paused on a metered connection");
         assert_eq!(background_message(&st("held", Some("paused while power saver is on"))), "Paused in power saver mode");
         assert_eq!(background_message(&st("idle", None)), "Up to date");
+        assert_eq!(background_message(&st("held", Some("paused on a metered network (T-Mobile)"))), "Paused on a metered connection (T-Mobile)");
         assert_eq!(background_message(&Status { sign_in_needed: true, ..st("error", Some("expired")) }), "Needs you to sign in again");
         assert_eq!(background_message(&st("error", Some("timed out"))), "Can't connect to the server");
         let mut s = st("idle", None);

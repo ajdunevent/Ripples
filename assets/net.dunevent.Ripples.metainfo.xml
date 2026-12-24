@@ -77,6 +77,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.3" date="2026-12-24">
+      <description>
+        <p>Metered connections are now judged by the network that actually reaches the server, so an unmetered Wi-Fi or VPN beside mobile data no longer pauses syncing, and the pause names the connection.</p>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-12-23">
       <description>
         <p>Clicking another app's notification no longer opens Ripples.</p>

@@ -212,6 +212,7 @@ pub struct DavClient {
     uploads_url: Option<String>,
     auth: Zeroizing<String>,
     limit: RateLimit,
+    peer: std::cell::Cell<Option<std::net::IpAddr>>,
 }
 
 impl DavClient {
@@ -235,6 +236,7 @@ impl DavClient {
             uploads_url: ep.uploads_url.map(|u| u.trim_end_matches('/').to_string()),
             auth,
             limit: RateLimit::default(),
+            peer: Default::default(),
         }
     }
 
@@ -262,9 +264,18 @@ impl DavClient {
     }
 
     async fn send(&self, m: &soup::Message, method: &'static str, rel: &str) -> Result<gio::InputStream, DavError> {
-        self.session.send_future(m, glib::Priority::DEFAULT).await.map_err(|error| {
+        let s = self.session.send_future(m, glib::Priority::DEFAULT).await.map_err(|error| {
             if is_cancelled(&error) { DavError::Cancelled } else { DavError::Transport { method, path: rel.to_string(), error } }
-        })
+        })?;
+        if let Some(ip) = m.remote_address().and_downcast::<gio::InetSocketAddress>().and_then(|a| a.address().to_string().parse().ok()) {
+            self.peer.set(Some(ip));
+        }
+        Ok(s)
+    }
+
+    /// The server address the last request reached.
+    pub fn peer(&self) -> Option<std::net::IpAddr> {
+        self.peer.get()
     }
 
     async fn read_all(&self, s: &gio::InputStream, method: &'static str, rel: &str) -> Result<Vec<u8>, DavError> {

@@ -7,6 +7,7 @@ mod login;
 mod notify;
 mod policy;
 mod push;
+mod route;
 mod service;
 mod stall;
 mod tray;

@@ -56,7 +56,10 @@ fn overall(s: &Status, transfers: &BTreeMap<String, Transfer>) -> (String, Strin
         _ if s.account.is_none() => ("Starting\u{2026}".into(), String::new()),
         _ if s.connections.is_empty() => ("No connections configured".into(), "Add one from the Connections tab.".into()),
         "paused" => ("Paused".into(), "Paused by you".into()),
-        "held" if reason.is_some_and(|r| r.contains("metered")) => ("Paused".into(), "Metered connection detected".into()),
+        "held" if reason.is_some_and(|r| r.contains("metered")) => match reason.and_then(|r| r.strip_suffix(')')?.rsplit_once(" (")) {
+            Some((_, n)) => ("Paused".into(), format!("Metered connection detected: {n}")),
+            None => ("Paused".into(), "Metered connection detected".into()),
+        },
         "held" if reason.is_some_and(|r| r.contains("power saver")) => ("Paused".into(), "Power Save Mode is active".into()),
         "offline" | "held" => ("Disconnected".into(), String::new()),
         "syncing" => {

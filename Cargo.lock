@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "ripples"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "gio",
  "glib",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "ripples-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "futures-util",
  "gio",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "ripples-daemon"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -1429,6 +1429,7 @@ dependencies = [
  "glib",
  "glib-unix",
  "inotify",
+ "libc",
  "oo7",
  "png",
  "ripples-core",
@@ -1441,7 +1442,7 @@ dependencies = [
 
 [[package]]
 name = "ripples-ipc"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "glib",
  "serde",
