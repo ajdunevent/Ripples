@@ -1,3 +1,5 @@
+.no-sync
+
 # Rust build artifacts
 /target/
 
