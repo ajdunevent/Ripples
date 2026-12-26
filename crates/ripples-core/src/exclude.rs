@@ -14,6 +14,7 @@ pub struct GlobalPattern {
 pub enum Reason {
     TempFile,
     NoSyncFile,
+    OwnFiles,
     GlobalPattern { auto_removable: bool },
     ConnectionPath,
 }
@@ -28,12 +29,17 @@ impl Reason {
 pub struct Rules {
     pub global: Vec<GlobalPattern>,
     pub connection: Vec<String>,
+    /// Folders Ripples keeps its own files in. Each sync changes them, so syncing them never ends.
+    pub own: Vec<String>,
 }
 
 impl Rules {
     /// `no_sync` holds the names listed by `.no-sync` in the entry's parent, from either side.
     pub fn reason(&self, no_sync: &HashSet<String>, rel: &str, is_dir: bool) -> Option<Reason> {
         let name = crate::dav::path::file_name(rel);
+        if self.own.iter().any(|o| o.is_empty() || rel.strip_prefix(o.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'))) {
+            return Some(Reason::OwnFiles);
+        }
         if name.starts_with(TEMP_FILE_PREFIX) {
             return Some(Reason::TempFile);
         }
@@ -80,6 +86,16 @@ pub fn rewrite_prefix(patterns: &mut [String], from: &str, to: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_files_never_sync() {
+        let r = Rules { own: vec![".var/app/net.dunevent.Ripples".into()], ..Rules::default() };
+        let none = HashSet::new();
+        assert_eq!(r.reason(&none, ".var/app/net.dunevent.Ripples", true), Some(Reason::OwnFiles));
+        assert_eq!(r.reason(&none, ".var/app/net.dunevent.Ripples/data/x", false), Some(Reason::OwnFiles));
+        assert_eq!(r.reason(&none, ".var/app", true), None);
+        assert_eq!(r.reason(&none, ".var/app/net.dunevent.Ripples2", true), None);
+    }
 
     #[test]
     fn whole_name_only() {
@@ -135,6 +151,7 @@ mod tests {
         let r = Rules {
             global: vec![GlobalPattern { pattern: ".DS_Store".into(), auto_removable: true }, GlobalPattern { pattern: "*.iso".into(), auto_removable: false }],
             connection: vec!["/private/".into()],
+            ..Rules::default()
         };
         let ns: HashSet<String> = parse_no_sync("# keys\nsigning.key\n\n");
         assert_eq!(r.reason(&ns, "a/.ripples-partial-x", false), Some(Reason::TempFile));

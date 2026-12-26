@@ -66,6 +66,19 @@ pub struct HeldGroup {
     pub deleted_on: String,
     pub files: u64,
     pub members: Vec<HeldDelete>,
+    /// Why it may not be deleted at all: not-mounted, different-disk, or no-access
+    #[serde(default)]
+    pub away: Option<String>,
+}
+
+/// How the UI names a folder that is away, for a `HeldGroup::away` value.
+pub fn away_title(away: &str, path: &str, conn_name: &str) -> String {
+    let folder = if path.is_empty() { conn_name } else { path.rsplit('/').next().unwrap_or(path) };
+    match away {
+        "not-mounted" => format!("{folder} isn't mounted"),
+        "different-disk" => format!("{folder} is a different disk"),
+        _ => "No access to .var/app".into(),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -82,6 +95,8 @@ pub struct HeldDelete {
     pub excluded: Vec<String>,
     #[serde(default)]
     pub excluded_total: u64,
+    #[serde(default)]
+    pub away: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

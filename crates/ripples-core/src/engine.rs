@@ -1,7 +1,9 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::stream::{self, StreamExt};
@@ -14,6 +16,7 @@ use crate::exclude::{self, Rules, NO_SYNC_FILENAME, TEMP_FILE_PREFIX};
 use crate::journal::{ConflictKind, Journal, JournalError, Skip, SkipKind, UploadInfo};
 use crate::local::{self, LocalEntry};
 use crate::model::{Direction, LocalState, RemoteState, Row};
+use crate::mounts::{self, Away};
 use crate::reconcile::{self, Decision, Move, Planned};
 
 pub struct ConnectionSpec {
@@ -24,6 +27,8 @@ pub struct ConnectionSpec {
     pub rules: Rules,
     pub names: NamePolicy,
     pub trash_local_deletes: bool,
+    /// Folder in `local_root` whose contents Flatpak hides.
+    pub no_access: Option<String>,
 }
 
 type ProgressHandler = Rc<dyn Fn(&TransferProgress)>;
@@ -67,6 +72,8 @@ impl Default for Tuning {
 #[derive(Debug, Clone, Default)]
 pub struct RoundOptions {
     pub full_local_scan: bool,
+    /// Holds back files that change all the time.
+    pub limit_busy: bool,
     /// Local directories (connection-relative) known to have changed.
     pub dirty: HashSet<String>,
     /// Held deletes at or under these paths go ahead.
@@ -94,6 +101,8 @@ pub struct HeldDelete {
     /// Some of the excluded server entries that would be deleted along with it, and how many there are.
     pub excluded: Vec<String>,
     pub excluded_total: u64,
+    /// Set when `path` may not be deleted at all.
+    pub away: Option<Away>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +125,7 @@ pub struct HeldGroup {
     pub deleted_on: DeletedOn,
     pub files: u64,
     pub members: Vec<HeldDelete>,
+    pub away: Option<Away>,
 }
 
 #[derive(Debug, Default)]
@@ -147,6 +157,8 @@ pub struct Report {
     pub deferred: Vec<String>,
     /// Local directories that need rescanning next round.
     pub dirty_again: HashSet<String>,
+    /// Newly held back uploads and when they may go ahead (Unix seconds).
+    pub held_back: Vec<(String, i64)>,
     /// Server file ids this round created, changed, moved, or deleted.
     pub written_fileids: Vec<String>,
     /// Every completed action with its path, in the order done.
@@ -190,6 +202,8 @@ impl Report {
 #[derive(Debug)]
 pub enum RoundError {
     LocalRootMissing(PathBuf),
+    /// Its disk or access is missing.
+    Away(String),
     RemoteRootMissing(String),
     Remote(DavError),
     Journal(JournalError),
@@ -203,6 +217,7 @@ pub enum RoundError {
 impl std::fmt::Display for RoundError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            RoundError::Away(p) => write!(f, "{} isn't available", if p.is_empty() { "the folder" } else { p }),
             RoundError::LocalRootMissing(p) => write!(f, "local folder {} is missing", p.display()),
             RoundError::RemoteRootMissing(p) => write!(f, "remote folder /{p} is missing"),
             RoundError::Remote(e) => write!(f, "{e}"),
@@ -313,6 +328,15 @@ pub struct Engine {
     journal: Journal,
     client: Rc<DavClient>,
     tuning: Tuning,
+    /// Folders whose disk or access is missing; nothing in them is synced.
+    away: RefCell<BTreeMap<String, Away>>,
+    /// Folders found to hold their synced files, with what was mounted there.
+    checked: RefCell<HashMap<String, Option<String>>>,
+    disks_seen: RefCell<BTreeMap<String, String>>,
+    /// The last file `hash_next` went past, and the ones it takes next.
+    unhashed: RefCell<(String, VecDeque<(String, LocalState)>)>,
+    /// Files changed since an upload that `churn` limits, and when they may go again.
+    held_back: RefCell<HashMap<String, i64>>,
     upload_seen: RefCell<HashMap<String, (u64, i64, Instant)>>,
     missing_seen: RefCell<HashMap<String, Instant>>,
     /// Once the guard trips, deletes stay held until decided, even when fewer remain.
@@ -335,6 +359,11 @@ impl Engine {
             journal,
             client,
             tuning,
+            away: RefCell::default(),
+            checked: RefCell::default(),
+            disks_seen: RefCell::default(),
+            unhashed: RefCell::default(),
+            held_back: RefCell::default(),
             upload_seen: RefCell::default(),
             missing_seen: RefCell::default(),
             holding: Default::default(),
@@ -406,7 +435,22 @@ impl Engine {
             _ => return Err(RoundError::LocalRootMissing(root)),
         }
 
+        let mut opts = opts.clone();
+        opts.full_local_scan |= self.check_disks(&mut opts).await?;
+        let opts = &opts;
+        for (p, why) in self.away.borrow().iter() {
+            let files = self.journal.file_count(p)?;
+            if files > 0 {
+                report.held_deletes.push(HeldDelete { path: p.clone(), is_dir: true, deleted_on: DeletedOn::Local, files, excluded: Vec::new(), excluded_total: 0, away: Some(*why) });
+            }
+        }
+        if self.away.borrow().contains_key("") {
+            *self.held.borrow_mut() = report.held_deletes.clone();
+            return Ok(report);
+        }
+
         let mut dirty = opts.dirty.clone();
+        dirty.extend(self.away.borrow().keys().map(|p| path::parent(p).to_string()));
         // Held deletes are planned again every round, so their parents are examined every round.
         dirty.extend(self.held.borrow().iter().filter(|h| h.deleted_on == DeletedOn::Local).map(|h| path::parent(&h.path).to_string()));
         let started = std::time::Instant::now();
@@ -423,7 +467,8 @@ impl Engine {
             }
             d = self.discover(opts.full_local_scan, &dirty).await?;
         }
-        let Some(d) = d else { return Ok(report) };
+        let Some(mut d) = d else { return Ok(report) };
+        self.ignore_new_dates(&mut d).await?;
         report.timing.scan = started.elapsed();
         report.timing.folders = d.examined;
         report.timing.items = d.items.len();
@@ -460,6 +505,7 @@ impl Engine {
         let mut blocked: Vec<String> = failed;
         blocked.extend(deferred);
         blocked.extend(d.failed.iter().map(|(p, _)| p.clone()));
+        blocked.extend(self.away.borrow().keys().cloned());
         blocked.extend(report.dirty_again.iter().cloned());
         // A conflicted file may have no journal row, so its folder is listed every round for the recheck.
         blocked.extend(self.journal.conflicts()?.into_iter().map(|c| c.path));
@@ -480,11 +526,101 @@ impl Engine {
         }
         activity::set("updating skipped items");
         self.update_skips(&d, &mut report)?;
+        self.journal.prune_churn(now_unix())?;
         report.written_fileids = std::mem::take(&mut *self.written.borrow_mut());
         self.learn_root_ids().await;
         report.timing.finish = t.elapsed();
         activity::set("between tracked steps");
         Ok(report)
+    }
+
+    /// Where a disk was mounted or unmounted in this connection since the last call.
+    pub fn disks_changed(&self) -> Vec<String> {
+        let now = mounts::separate_disks(&self.spec.borrow().local_root);
+        let before = self.disks_seen.replace(now.clone());
+        let paths: BTreeSet<&String> = before.keys().chain(now.keys()).collect();
+        paths.into_iter().filter(|p| before.get(*p) != now.get(*p)).cloned().collect()
+    }
+
+    fn is_excluded(&self, rel: &str) -> Result<bool, RoundError> {
+        let rules = self.spec.borrow().rules.clone();
+        let mut p = rel;
+        while !p.is_empty() {
+            let parent = path::parent(p);
+            let mut no_sync = self.journal.no_sync(parent, true)?;
+            no_sync.extend(self.journal.no_sync(parent, false)?);
+            if rules.reason(&no_sync, p, true).is_some() {
+                return Ok(true);
+            }
+            p = parent;
+        }
+        Ok(false)
+    }
+
+    /// Whether at least half of the synced files under `dir` are there and unchanged.
+    async fn holds_synced_files(&self, dir: &str) -> Result<bool, RoundError> {
+        let files: Vec<(PathBuf, LocalState)> = self.journal.subtree(dir)?.into_iter().filter(|r| !r.is_dir()).map(|r| (self.local_path(&r.path), r.local)).collect();
+        let needed = files.len().div_ceil(2);
+        let same = |(p, was): &&(PathBuf, LocalState)| matches!(local::stat(p), Ok(Some(LocalEntry::Item(l))) if l.same_as(was));
+        Ok(local::blocking(move || files.iter().filter(same).take(needed).count() >= needed).await)
+    }
+
+    /// Finds the folders whose disk or access is missing, and prepares `opts` for what was decided
+    /// about them. True when a disk came or went, which no change event reports.
+    async fn check_disks(&self, opts: &mut RoundOptions) -> Result<bool, RoundError> {
+        let (root, no_access) = {
+            let s = self.spec.borrow();
+            (s.local_root.clone(), s.no_access.clone())
+        };
+        let now = mounts::separate_disks(&root);
+        let mut away = BTreeMap::new();
+        let mut deleting = Vec::new();
+        let mut rescan = false;
+        let approved = |p: &str| opts.approve_deletes.iter().chain(&opts.keep_excluded).any(|a| a == p);
+        if let Some(p) = no_access {
+            if !self.is_excluded(&p)? {
+                if approved(&p) && self.journal.file_count(&p)? > 0 {
+                    deleting.push(p);
+                } else {
+                    away.insert(p, Away::NoAccess);
+                }
+            }
+        }
+        let known: BTreeSet<String> = self.journal.disks()?.into_iter().chain(now.keys().cloned()).collect();
+        for p in known {
+            if away.keys().chain(&deleting).any(|a| under_or_at(&p, a)) || self.is_excluded(&p)? {
+                continue;
+            }
+            let id = now.get(&p).cloned();
+            if self.checked.borrow().get(&p) == Some(&id) {
+                continue;
+            }
+            let restore = opts.restore_deletes.contains(&p);
+            if !self.holds_synced_files(&p).await? && !restore {
+                self.journal.set_disk(&p, true)?;
+                self.checked.borrow_mut().remove(&p);
+                if approved(&p) {
+                    deleting.push(p);
+                } else {
+                    away.insert(p, if id.is_some() { Away::DifferentDisk } else { Away::NotMounted });
+                }
+                continue;
+            }
+            if restore {
+                // Without rows its files are copied back like new ones.
+                self.journal.delete_subtree(&p)?;
+                self.journal.invalidate_dir(path::parent(&p))?;
+            }
+            self.journal.set_disk(&p, id.is_some())?;
+            self.checked.borrow_mut().insert(p, id);
+            rescan = true;
+        }
+        rescan |= !deleting.is_empty();
+        // What this device excludes there isn't known, so it stays on the server.
+        opts.keep_excluded.extend(deleting);
+        opts.restore_deletes.retain(|p| !away.contains_key(p));
+        *self.away.borrow_mut() = away;
+        Ok(rescan)
     }
 
     /// Merges this round's skips into the stored ones. A stored skip lapses once the side it
@@ -532,7 +668,7 @@ impl Engine {
         let now = Instant::now();
         let settled = now.checked_sub(self.tuning.delete_settle).unwrap_or(now);
         self.missing_seen.borrow_mut().extend(held.iter().map(|h| (h.path.clone(), settled)));
-        self.holding.set(held.iter().any(|h| h.excluded_total == 0));
+        self.holding.set(held.iter().any(|h| h.excluded_total == 0 && h.away.is_none()));
         *self.held.borrow_mut() = held;
     }
 
@@ -541,6 +677,35 @@ impl Engine {
         let mut out: Vec<String> = self.gone_dirs.borrow().values().flat_map(|g| g.excluded.iter().filter(|x| under_or_at(x, dir)).cloned()).collect();
         out.sort();
         out
+    }
+
+    /// Whether a change to `rel` can wait for `take_due`.
+    pub fn is_held_back(&self, rel: &str) -> bool {
+        let held = self.held_back.borrow();
+        held.contains_key(rel) || (crate::churn::is_companion(rel) && held.contains_key(&*crate::churn::key(rel)))
+    }
+
+    /// How long until the next held back upload may go ahead.
+    pub fn next_due(&self) -> Option<Duration> {
+        let t = *self.held_back.borrow().values().min()?;
+        Some(Duration::from_secs((t - now_unix()).max(0) as u64))
+    }
+
+    /// Folders of the uploads that may go ahead now, which are no longer held back.
+    pub fn take_due(&self) -> Vec<String> {
+        let now = now_unix();
+        let mut dirs = Vec::new();
+        self.held_back.borrow_mut().retain(|p, t| {
+            if *t <= now {
+                dirs.push(path::parent(p).to_string());
+            }
+            *t > now
+        });
+        dirs
+    }
+
+    pub fn take_all_held_back(&self) -> Vec<String> {
+        self.held_back.borrow_mut().drain().map(|(p, _)| path::parent(&p).to_string()).collect()
     }
 
     pub fn is_synced(&self, rel: &str) -> bool {
@@ -561,10 +726,15 @@ impl Engine {
     pub fn held_groups(&self) -> Vec<HeldGroup> {
         let held = self.held.borrow().clone();
         let mut by_parent: BTreeMap<(String, bool), Vec<HeldDelete>> = BTreeMap::new();
+        let mut out = Vec::new();
         for h in held {
+            if h.away.is_some() {
+                let kind = if h.path.is_empty() { HeldGroupKind::Everything } else { HeldGroupKind::Path };
+                out.push(HeldGroup { kind, path: h.path.clone(), deleted_on: h.deleted_on, files: h.files, away: h.away, members: vec![h] });
+                continue;
+            }
             by_parent.entry((path::parent(&h.path).to_string(), h.deleted_on == DeletedOn::Local)).or_default().push(h);
         }
-        let mut out = Vec::new();
         for ((parent, _), members) in by_parent {
             let deleted_on = members[0].deleted_on;
             let children = self.journal.children(&parent).map(|c| c.len()).unwrap_or(usize::MAX);
@@ -575,17 +745,18 @@ impl Engine {
                     deleted_on,
                     files: members.iter().map(|m| m.files).sum(),
                     members,
+                    away: None,
                 });
                 continue;
             }
             let (dirs, files): (Vec<HeldDelete>, Vec<HeldDelete>) = members.into_iter().partition(|m| m.is_dir);
             for m in dirs {
-                out.push(HeldGroup { kind: HeldGroupKind::Path, path: m.path.clone(), deleted_on, files: m.files, members: vec![m] });
+                out.push(HeldGroup { kind: HeldGroupKind::Path, path: m.path.clone(), deleted_on, files: m.files, members: vec![m], away: None });
             }
             match files.len() {
                 0 => {}
-                1 => out.push(HeldGroup { kind: HeldGroupKind::Path, path: files[0].path.clone(), deleted_on, files: 1, members: files }),
-                n => out.push(HeldGroup { kind: HeldGroupKind::Files, path: parent, deleted_on, files: n as u64, members: files }),
+                1 => out.push(HeldGroup { kind: HeldGroupKind::Path, path: files[0].path.clone(), deleted_on, files: 1, members: files, away: None }),
+                n => out.push(HeldGroup { kind: HeldGroupKind::Files, path: parent, deleted_on, files: n as u64, members: files, away: None }),
             }
         }
         out
@@ -789,6 +960,14 @@ impl Engine {
                 }
                 if b.is_some() {
                     d.excluded_rows.push(rel);
+                }
+                continue;
+            }
+
+            if self.away.borrow().contains_key(&rel) {
+                d.keeps_local.insert(dir.to_string());
+                if r.is_some() {
+                    excluded_here.push(rel);
                 }
                 continue;
             }
@@ -1091,6 +1270,14 @@ impl Engine {
                     let age_ns = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_nanos() as i64) - l.mtime_ns;
                     let age = Duration::from_nanos(age_ns.max(0) as u64);
                     let wait = self.tuning.upload_quiet.saturating_sub(since_seen.min(age));
+                    let key = crate::churn::key(&p.path);
+                    let until = self.journal.churn(&key)?.and_then(|c| crate::churn::not_before(&p.path, &c)).filter(|t| opts.limit_busy && *t > now_unix());
+                    if let Some(t) = until {
+                        if self.held_back.borrow_mut().insert(p.path.clone(), t) != Some(t) {
+                            report.held_back.push((p.path.clone(), t));
+                        }
+                        continue;
+                    }
                     if !wait.is_zero() {
                         report.retry_in(wait);
                         deferred.push(p.path.clone());
@@ -1153,6 +1340,7 @@ impl Engine {
                     files: if p.is_dir { self.journal.file_count(&p.path).unwrap_or(0) } else { 1 },
                     excluded: excluded.iter().take(EXCLUDED_SHOWN).cloned().collect(),
                     excluded_total: excluded.len() as u64,
+                    away: None,
                 });
                 deferred.push(p.path.clone());
             }
@@ -1249,6 +1437,8 @@ impl Engine {
                     }
                     let r = match &p.decision {
                         Decision::Upload(cond) => self.upload(item, cond).await.map(|_| {
+                            self.held_back.borrow_mut().remove(&p.path);
+                            let _ = self.journal.record_upload(&crate::churn::key(&p.path), now_unix());
                             let mut rc = report_cell.borrow_mut();
                             rc.uploads += 1;
                             rc.done.push((Done::Uploaded, p.path.clone()));
@@ -1431,7 +1621,8 @@ impl Engine {
             },
         };
         self.wrote(remote_state.fileid.as_deref());
-        self.journal.upsert(&Row { path: item.path.clone(), local: before, remote: remote_state, hash: None })?;
+        let hash = self.hash_of(&item.path, &before).await;
+        self.journal.upsert(&Row { path: item.path.clone(), local: before, remote: remote_state, hash })?;
         Ok(())
     }
 
@@ -1492,7 +1683,81 @@ impl Engine {
             mtime,
             ..remote.clone()
         };
-        self.journal.upsert(&Row { path: item.path.clone(), local, remote: remote_state, hash: None })?;
+        let hash = self.hash_of(&item.path, &local).await;
+        self.journal.upsert(&Row { path: item.path.clone(), local, remote: remote_state, hash })?;
+        Ok(())
+    }
+
+    /// Hashes the next file synced before hashes were recorded, if it is still as it was synced.
+    /// False when there are none left.
+    pub async fn hash_next(&self, stop: &Arc<AtomicBool>) -> Result<bool, RoundError> {
+        if self.unhashed.borrow().1.is_empty() {
+            let after = self.unhashed.borrow().0.clone();
+            self.unhashed.borrow_mut().1 = self.journal.unhashed(&after, 100)?.into();
+        }
+        let Some((rel, was)) = self.unhashed.borrow_mut().1.pop_front() else {
+            // Past every path, so later calls don't search the journal again.
+            self.unhashed.borrow_mut().0 = char::MAX.to_string();
+            return Ok(false);
+        };
+        let (p, flag, expected) = (self.local_path(&rel), stop.clone(), was.clone());
+        let hash = local::blocking(move || {
+            let same = || matches!(local::stat(&p), Ok(Some(LocalEntry::Item(l))) if l.same_as(&expected));
+            if !same() {
+                return None;
+            }
+            local::hash_file_until(&p, &flag).ok().filter(|_| same())
+        })
+        .await;
+        match hash {
+            Some(h) => self.journal.set_hash(&rel, &was, h)?,
+            None if stop.load(Ordering::Relaxed) => {
+                self.unhashed.borrow_mut().1.push_front((rel, was));
+                return Ok(true);
+            }
+            None => {}
+        }
+        self.unhashed.borrow_mut().0 = rel;
+        Ok(true)
+    }
+
+    /// Hash of the contents of `rel`, unless it no longer is as `expected`.
+    async fn hash_of(&self, rel: &str, expected: &LocalState) -> Option<u64> {
+        let p = self.local_path(rel);
+        let q = p.clone();
+        let hash = local::blocking(move || local::hash_file(&p)).await.ok()?;
+        matches!(local::stat(&q), Ok(Some(LocalEntry::Item(l))) if l == *expected).then_some(hash)
+    }
+
+    /// Deleted files whose other copy only got a new date are treated as unchanged there, so the
+    /// deletion isn't undone.
+    async fn ignore_new_dates(&self, d: &mut Discovery) -> Result<(), RoundError> {
+        if self.spec.borrow().direction != Direction::Both {
+            return Ok(());
+        }
+        let limit = self.tuning.max_file_size;
+        for i in &mut d.items {
+            let Some(b) = i.base.as_mut().filter(|b| !b.is_dir()) else { continue };
+            let Some(hash) = b.hash else { continue };
+            match (&i.local, &i.remote) {
+                (Some(l), None) if !l.is_dir && l.size == b.local.size && !l.same_as(&b.local) => {
+                    if self.hash_of(&i.path, l).await != Some(hash) {
+                        continue;
+                    }
+                    b.local = l.clone();
+                }
+                (None, Some(r)) if !r.is_dir && r.size == b.remote.size && !r.unedited_since(&b.remote) && (limit == 0 || r.size <= limit) => {
+                    // Costs what copying the file back would.
+                    let same = r.size == 0 || matches!(self.client.hash_range(&self.remote_path(&i.path), 0, r.size - 1).await, Ok(RangeHash::Hashed(h)) if h == hash);
+                    if !same {
+                        continue;
+                    }
+                    b.remote = r.clone();
+                }
+                _ => continue,
+            }
+            self.journal.upsert(b)?;
+        }
         Ok(())
     }
 
@@ -1640,6 +1905,9 @@ impl Engine {
         if !Resolution::allowed_for(c.kind).contains(&how) {
             return Err(RoundError::ReadOnly(rel.to_string()));
         }
+        if let Some(p) = self.away.borrow().keys().find(|p| under_or_at(rel, p)) {
+            return Err(RoundError::Away(p.clone()));
+        }
         let direction = self.spec.borrow().direction;
         let lp = self.local_path(rel);
         let local = match local::stat(&lp)? {
@@ -1721,6 +1989,7 @@ mod tests {
             direction: Direction::Both,
             rules: Rules::default(),
             names: NamePolicy::default(),
+            no_access: None,
             trash_local_deletes: false,
         };
         let e = Engine::new(spec, journal, client, Tuning::default());

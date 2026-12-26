@@ -54,6 +54,22 @@ pub const DEFAULT_EXCLUDE_PATTERNS: &[(&str, bool)] = &[
     (".stversions", false),
     ("My Saved Places.", false),
     ("*.sb-*", false),
+    (".sync_*.db*", false),
+    (".csync_journal.db*", false),
+    (".owncloudsync.log*", false),
+    (".nextcloudsync.log*", false),
+    (".nextcloudpermissions.log*", false),
+    ("*.idlk", false),
+    ("*.prlock", false),
+    ("*.dwl", false),
+    ("*.dwl2", false),
+    ("*~lock~", false),
+    ("*.kextraction", false),
+    (".cache/", false),
+    ("/.var/app/*/cache/", false),
+    ("cache2/", false),
+    ("Code Cache/", false),
+    ("GPUCache/", false),
 ];
 
 pub const MB: u64 = 1_000_000;
@@ -127,6 +143,8 @@ pub struct AppConfig {
     pub pause_on_metered: bool,
     #[serde(default = "default_true")]
     pub pause_on_power_save_mode: bool,
+    #[serde(default = "default_true")]
+    pub limit_busy_files: bool,
     #[serde(default)]
     pub bandwidth_limit_kbps: u32,
     #[serde(default)]
@@ -180,6 +198,32 @@ pub fn config_dir() -> PathBuf {
 
 pub fn data_dir() -> PathBuf {
     glib::user_data_dir().join("ripples")
+}
+
+/// Folders with Ripples' own files, relative to `root`, for those inside it.
+pub fn own_dirs_in(root: &Path) -> Vec<String> {
+    let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let app = real(glib::home_dir()).join(".var/app/net.dunevent.Ripples");
+    dirs_in(&real(root.to_path_buf()), &[app, real(config_dir()), real(data_dir())])
+}
+
+/// The folder with other apps' data, relative to `root`, if Flatpak hides its contents.
+pub fn no_access_in(root: &Path) -> Option<String> {
+    let info = glib::KeyFile::new();
+    info.load_from_file("/.flatpak-info", glib::KeyFileFlags::NONE).ok()?;
+    let granted = info.string("Context", "filesystems").unwrap_or_default();
+    if granted.split(';').any(|f| f.split(':').next() == Some("~/.var/app")) {
+        return None;
+    }
+    let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let app = real(glib::home_dir()).join(".var/app");
+    dirs_in(&real(root.to_path_buf()), &[app]).into_iter().next()
+}
+
+fn dirs_in(root: &Path, dirs: &[PathBuf]) -> Vec<String> {
+    dirs.iter()
+        .filter_map(|d| if root.starts_with(d) { Some(String::new()) } else { d.strip_prefix(root).ok().map(|r| r.to_string_lossy().into_owned()) })
+        .collect()
 }
 
 /// A file that fails to parse is kept as `<name>.corrupted` and defaults are used.
@@ -252,3 +296,25 @@ impl CustomExcludePatterns {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn official_client_files_are_excluded() {
+        let hit = |n: &str| DEFAULT_EXCLUDE_PATTERNS.iter().any(|(p, _)| crate::pattern::matches_pattern(p, n, n, false));
+        for n in [".sync_1a2b.db", ".sync_1a2b.db-wal", "._sync_1a2b.db", ".nextcloudsync.log", ".nextcloudsync.log.1", "a.afphoto~lock~"] {
+            assert!(hit(n), "{n}");
+        }
+        assert!(!hit("sync_notes.db") && !hit("photo.afphoto"));
+    }
+
+    #[test]
+    fn own_dirs_relative_to_a_root() {
+        let own = [PathBuf::from("/home/u/.var/app/R")];
+        assert_eq!(dirs_in(Path::new("/home/u"), &own), [".var/app/R"]);
+        assert_eq!(dirs_in(Path::new("/home/u/.var/app/R/data"), &own), [""]);
+        assert!(dirs_in(Path::new("/home/u/Documents"), &own).is_empty());
+    }
+}

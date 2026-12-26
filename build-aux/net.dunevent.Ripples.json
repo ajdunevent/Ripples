@@ -14,6 +14,7 @@
         "--socket=fallback-x11",
         "--device=dri",
         "--filesystem=home",
+        "--filesystem=~/.var/app",
         "--talk-name=org.gnome.OnlineAccounts",
         "--talk-name=org.gnome.Settings",
         "--system-talk-name=org.freedesktop.UPower",

@@ -242,6 +242,7 @@ struct Entry {
 struct Tree {
     ui: Rc<Ui>,
     globals: Vec<String>,
+    own: Vec<String>,
     /// Connection-relative folders the user unchecked.
     unchecked: Rc<RefCell<HashSet<String>>>,
     checks_running: Cell<usize>,
@@ -268,7 +269,7 @@ async fn merged_children(tree: &Tree, local: Option<&Path>, remote: Option<&str>
         .into_iter()
         .map(|(name, (l, r))| {
             let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            let excluded_globally = no_sync.contains(&name) || tree.globals.iter().any(|g| matches_pattern(g, &child_rel, &name, true));
+            let excluded_globally = no_sync.contains(&name) || tree.own.contains(&child_rel) || tree.globals.iter().any(|g| matches_pattern(g, &child_rel, &name, true));
             Entry {
                 local: l.then(|| local.unwrap().join(&name)),
                 remote: r.then(|| if remote.unwrap().is_empty() { name.clone() } else { format!("{}/{name}", remote.unwrap()) }),
@@ -371,7 +372,8 @@ fn node(tree: Rc<Tree>, e: Entry, depth: u32) -> gtk::Widget {
 
 /// Fills `list` with the folders of both sides; `unchecked` collects the folders to exclude.
 pub fn merged_tree(ui: &Rc<Ui>, list: &gtk::ListBox, local: Option<PathBuf>, remote: Option<String>, globals: Vec<String>, unchecked: Rc<RefCell<HashSet<String>>>) {
-    let tree = Rc::new(Tree { ui: ui.clone(), globals, unchecked, checks_running: Cell::new(0) });
+    let own = local.as_deref().map(ripples_ipc::config::own_dirs_in).unwrap_or_default();
+    let tree = Rc::new(Tree { ui: ui.clone(), globals, own, unchecked, checks_running: Cell::new(0) });
     let list = list.clone();
     spawn(async move {
         let found = merged_children(&tree, local.as_deref(), remote.as_deref(), "").await;

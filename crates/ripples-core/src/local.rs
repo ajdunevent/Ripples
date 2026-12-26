@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -81,10 +82,18 @@ pub fn scan_dir(dir: &Path) -> std::io::Result<Option<DirScan>> {
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<u64> {
+    hash_file_until(path, &AtomicBool::new(false))
+}
+
+/// Fails once `stop` is set.
+pub fn hash_file_until(path: &Path, stop: &AtomicBool) -> std::io::Result<u64> {
     let mut f = std::fs::File::open(path)?;
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             return Ok(h.digest());

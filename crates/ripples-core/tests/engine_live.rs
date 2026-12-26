@@ -48,6 +48,7 @@ impl Fixture {
             direction,
             rules,
             names: NamePolicy { extensions: vec![".part".into()], names: vec![".htaccess".into()], ..Default::default() },
+            no_access: None,
             trash_local_deletes: false,
         };
         Engine::new(spec, journal, self.client.clone(), tuning)
@@ -345,7 +346,7 @@ fn guards_and_exclusions() {
         f.write("scratch.tmp", "tmp");
         f.write("keep/.DS_Store", "junk");
         f.write("keep/k.txt", "k");
-        let rules = Rules { global: vec![GlobalPattern { pattern: "*.tmp".into(), auto_removable: false }, GlobalPattern { pattern: ".DS_Store".into(), auto_removable: true }], connection: vec![] };
+        let rules = Rules { global: vec![GlobalPattern { pattern: "*.tmp".into(), auto_removable: false }, GlobalPattern { pattern: ".DS_Store".into(), auto_removable: true }], ..Rules::default() };
         f.write("draft.PART", "refused by name");
         let e = f.engine(Direction::Both, Tuning { delete_settle: Duration::from_secs(2), ..instant() }, rules);
         let seen = Rc::new(std::cell::RefCell::new(Vec::new()));

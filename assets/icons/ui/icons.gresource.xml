@@ -4,8 +4,10 @@
     <file preprocess="xml-stripblanks">circle-check-cross-symbolic.svg</file>
     <file preprocess="xml-stripblanks">dialog-warning-symbolic.svg</file>
     <file preprocess="xml-stripblanks">document-edit-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">folder-download-symbolic.svg</file>
     <file preprocess="xml-stripblanks">folder-new-symbolic.svg</file>
     <file preprocess="xml-stripblanks">folder-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">folder-upload-symbolic.svg</file>
     <file preprocess="xml-stripblanks">go-next-symbolic.svg</file>
     <file preprocess="xml-stripblanks">go-previous-symbolic.svg</file>
     <file preprocess="xml-stripblanks">go-up-symbolic.svg</file>
@@ -17,6 +19,7 @@
     <file preprocess="xml-stripblanks">object-select-symbolic.svg</file>
     <file preprocess="xml-stripblanks">open-menu-symbolic.svg</file>
     <file preprocess="xml-stripblanks">preferences-system-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">preferences-system-time-symbolic.svg</file>
     <file preprocess="xml-stripblanks">process-stop-symbolic.svg</file>
     <file preprocess="xml-stripblanks">user-trash-symbolic.svg</file>
     <file preprocess="xml-stripblanks">view-refresh-symbolic.svg</file>

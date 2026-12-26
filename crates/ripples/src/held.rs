@@ -1,5 +1,5 @@
-//! Held deletions: one deck page per connection and side, where each line gets Delete or
-//! Restore and the choices are applied together.
+//! Held deletions: one deck page per connection and side, where each line has a menu with
+//! Wait, Delete, and Restore, and the choices are applied together. A folder that is away has a page of its own.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -30,23 +30,65 @@ struct Node {
     children: RefCell<Option<Vec<Rc<Node>>>>,
     parent: Weak<Node>,
     row: RefCell<Option<adw::PreferencesRow>>,
-    delete: gtk::ToggleButton,
-    restore: gtk::ToggleButton,
-    /// Set while buttons are changed in code.
-    quiet: Cell<bool>,
+    menu: gtk::MenuButton,
+    icon: gtk::Image,
+    /// Shown instead of `icon` when the folder's items have different choices.
+    mixed: gtk::CheckButton,
+    /// Beside the menu's options, in `CHOICES` order.
+    checks: Vec<gtk::Image>,
+    options: Rc<Options>,
+}
+
+const CHOICES: [Option<Choice>; 3] = [None, Some(Choice::Delete), Some(Choice::Restore)];
+
+/// Icon, name, and explanation of each choice on a page, in `CHOICES` order.
+struct Options {
+    rows: [(&'static str, &'static str, &'static str); 3],
+    can_restore: bool,
+}
+
+impl Options {
+    fn new(side: &str, away: Option<&str>) -> Self {
+        let delete = match side {
+            "remote" => "Remove from this device too",
+            _ if away.is_some() => "Remove from the server",
+            _ => "Remove from the server too",
+        };
+        let restore = match away {
+            _ if side == "remote" => ("folder-upload-symbolic", "Restore", "Upload to the server again"),
+            Some("different-disk") => ("folder-download-symbolic", "Restore", "Download to this disk"),
+            _ => ("folder-download-symbolic", "Restore", "Download to this device again"),
+        };
+        Options {
+            rows: [("preferences-system-time-symbolic", "Wait", "Leave everything as it is for now"), ("user-trash-symbolic", "Delete", delete), restore],
+            can_restore: away != Some("no-access"),
+        }
+    }
 }
 
 impl Node {
     fn show(&self) {
-        self.quiet.set(true);
-        self.delete.set_active(self.choice.get() == Some(Choice::Delete));
-        self.restore.set_active(self.choice.get() == Some(Choice::Restore));
-        self.quiet.set(false);
+        let mixed = self.is_mixed();
+        let chosen = CHOICES.iter().position(|c| *c == self.choice.get()).filter(|_| !mixed);
+        let name = chosen.map_or("Mixed", |i| self.options.rows[i].1);
+        self.menu.update_property(&[gtk::accessible::Property::Label(name)]);
+        self.icon.set_visible(chosen.is_some());
+        self.mixed.set_visible(chosen.is_none());
+        if let Some(i) = chosen {
+            self.icon.set_icon_name(Some(self.options.rows[i].0));
+        }
+        if self.choice.get().is_some() {
+            self.icon.add_css_class("chosen");
+        } else {
+            self.icon.remove_css_class("chosen");
+        }
+        for (i, c) in self.checks.iter().enumerate() {
+            c.set_opacity(if chosen == Some(i) { 1.0 } else { 0.0 });
+        }
         let detail = match self.excluded.borrow().note() {
             Some(n) => format!("{} \u{b7} {}", files_text(self.files), glib::markup_escape_text(&n)),
             None => files_text(self.files),
         };
-        let mixed = self.is_mixed();
         if let Some(r) = self.row.borrow().as_ref().and_then(|r| r.downcast_ref::<adw::ExpanderRow>().cloned()) {
             r.set_subtitle(&if mixed { format!("Mixed \u{b7} {detail}") } else { detail });
         }
@@ -177,6 +219,10 @@ fn line_for(g: &HeldGroup, conn_name: &str) -> Line {
     let members: Vec<Child> = g.members.iter().map(|m| (m.path.clone(), m.is_dir, m.files, Excluded::of(&m.path, &m.excluded, m.excluded_total))).collect();
     let excluded = Excluded::sum(members.iter().map(|m| &m.3));
     let paths = g.members.iter().map(|m| m.path.clone()).collect();
+    if g.away.is_some() {
+        let title = if g.path.is_empty() { format!("<b>{}</b>", glib::markup_escape_text(conn_name)) } else { path_markup(&g.path) };
+        return Line { title, subtitle: Some(files_text(g.files)), paths, dir: None, files: g.files, excluded, members: None };
+    }
     match g.kind.as_str() {
         "contents" => Line { title: format!("Contents of {}", path_markup(&g.path)), subtitle: None, paths, dir: None, files: g.files, excluded, members: Some(members) },
         "everything" => Line {
@@ -212,12 +258,28 @@ fn line_for(g: &HeldGroup, conn_name: &str) -> Line {
     }
 }
 
-fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32, add: &dyn Fn(&gtk::Widget)) -> Rc<Node> {
-    let delete = gtk::ToggleButton::builder().label("Delete").valign(gtk::Align::Center).build();
-    let restore = gtk::ToggleButton::builder().label("Restore").valign(gtk::Align::Center).build();
-    let linked = gtk::Box::builder().css_classes(["linked"]).valign(gtk::Align::Center).build();
-    linked.append(&delete);
-    linked.append(&restore);
+fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, options: &Rc<Options>, parent: Weak<Node>, depth: u32, add: &dyn Fn(&gtk::Widget)) -> Rc<Node> {
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
+    let mut checks = Vec::new();
+    for (i, (icon, name, what)) in options.rows.iter().enumerate() {
+        let content = gtk::Box::builder().spacing(12).margin_top(8).margin_bottom(8).margin_start(8).margin_end(8).build();
+        content.append(&gtk::Image::from_icon_name(icon));
+        let text = gtk::Box::builder().orientation(gtk::Orientation::Vertical).hexpand(true).build();
+        text.append(&gtk::Label::builder().label(*name).xalign(0.0).css_classes(["heading"]).build());
+        text.append(&gtk::Label::builder().label(*what).xalign(0.0).css_classes(["dim-label", "caption"]).build());
+        content.append(&text);
+        let check = gtk::Image::from_icon_name("object-select-symbolic");
+        content.append(&check);
+        checks.push(check);
+        list.append(&gtk::ListBoxRow::builder().child(&content).sensitive(options.can_restore || CHOICES[i] != Some(Choice::Restore)).build());
+    }
+    let popover = gtk::Popover::builder().child(&list).build();
+    let icon = gtk::Image::builder().halign(gtk::Align::Center).valign(gtk::Align::Center).build();
+    let mixed = gtk::CheckButton::builder().inconsistent(true).can_target(false).can_focus(false).halign(gtk::Align::Center).valign(gtk::Align::Center).build();
+    let face = gtk::Box::builder().halign(gtk::Align::Center).valign(gtk::Align::Center).build();
+    face.append(&icon);
+    face.append(&mixed);
+    let menu = gtk::MenuButton::builder().child(&face).css_classes(["choice"]).margin_end(depth as i32 * INDENT_PER_DEPTH).valign(gtk::Align::Center).popover(&popover).build();
     let inherited = parent.upgrade().and_then(|p| p.choice.get());
     let node = Rc::new(Node {
         paths: line.paths,
@@ -228,27 +290,23 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32,
         children: RefCell::new(None),
         parent,
         row: RefCell::default(),
-        delete: delete.clone(),
-        restore: restore.clone(),
-        quiet: Cell::new(false),
+        menu: menu.clone(),
+        icon,
+        mixed,
+        checks,
+        options: options.clone(),
     });
-    for (b, c) in [(&delete, Choice::Delete), (&restore, Choice::Restore)] {
-        let w = Rc::downgrade(&node);
-        b.connect_toggled(move |b| {
-            let Some(n) = w.upgrade() else { return };
-            if n.quiet.get() {
-                return;
-            }
-            n.set_down(if b.is_active() { Some(c) } else { None });
-            n.settle_up();
-        });
-    }
-    let indent = gtk::Box::builder().width_request(depth as i32 * INDENT_PER_DEPTH).build();
+    let w = Rc::downgrade(&node);
+    list.connect_row_activated(move |_, r| {
+        popover.popdown();
+        let Some(n) = w.upgrade() else { return };
+        n.set_down(CHOICES[r.index() as usize]);
+        n.settle_up();
+    });
     let expandable = node.dir.is_some() || line.members.is_some();
     let row: adw::PreferencesRow = if expandable {
         let row = adw::ExpanderRow::builder().title(line.title.as_str()).subtitle(files_text(node.files)).use_markup(true).build();
-        row.add_prefix(&indent);
-        row.add_suffix(&linked);
+        row.add_prefix(&menu);
         let (ui, conn, w) = (ui.clone(), conn.to_string(), Rc::downgrade(&node));
         let members = RefCell::new(line.members);
         row.connect_expanded_notify(move |r| {
@@ -292,7 +350,7 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32,
                         members: None,
                     };
                     let add_row = |w: &gtk::Widget| r.add_row(w);
-                    nodes.push(add_line(&ui, &conn, line, Rc::downgrade(&n), depth + 1, &add_row));
+                    nodes.push(add_line(&ui, &conn, line, &n.options, Rc::downgrade(&n), depth + 1, &add_row));
                 }
                 *n.children.borrow_mut() = Some(nodes);
             });
@@ -303,8 +361,7 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32,
         if let Some(s) = line.subtitle.filter(|s| !s.is_empty()) {
             row.set_subtitle(&glib::markup_escape_text(&s));
         }
-        row.add_prefix(&indent);
-        row.add_suffix(&linked);
+        row.add_prefix(&menu);
         row.upcast()
     };
     add(row.upcast_ref());
@@ -313,53 +370,61 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32,
     node
 }
 
-pub const SIDES: [&str; 2] = ["local", "remote"];
+/// The pages for `c`'s held deletions: "local", "remote", or "away:" and a path.
+pub fn pages(c: &ConnStatus) -> Vec<String> {
+    let mut out: Vec<String> = c.held.iter().map(page_of).collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn page_of(g: &HeldGroup) -> String {
+    if g.away.is_some() { format!("away:{}", g.path) } else { g.deleted_on.clone() }
+}
 
 /// Chosen paths to delete, to restore, and to delete except for what this device excludes.
 pub type OnApply = Rc<dyn Fn(Vec<String>, Vec<String>, Vec<String>)>;
 
-/// The deck page for `c`'s held deletions on `side`, if any. `on_apply` gets the choices
+/// The deck page `side` (see `pages`) for `c`, if anything on it is held. `on_apply` gets the choices
 /// once confirmed.
 pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Option<gtk::Widget> {
-    let heading = if side == "local" { "Deleted on this device" } else { "Deleted on the server" };
     {
-        let groups: Vec<&HeldGroup> = c.held.iter().filter(|g| g.deleted_on == side).collect();
+        let groups: Vec<&HeldGroup> = c.held.iter().filter(|g| page_of(g) == side).collect();
         if groups.is_empty() {
             return None;
         }
-        let total: u64 = groups.iter().map(|g| g.files).sum();
-        let (here, other) = if side == "local" { ("this device", "the server") } else { ("the server", "this device") };
+        let away = groups[0].away.clone();
+        let (here, other) = if side == "remote" { ("the server", "this device") } else { ("this device", "the server") };
+        let options = Rc::new(Options::new(side, away.as_deref()));
+        let heading = match away.as_deref() {
+            Some(why) => ripples_ipc::away_title(why, &groups[0].path, &c.name),
+            None => format!("Deleted on {here}"),
+        };
         let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_top(24).margin_bottom(24).margin_start(12).margin_end(12).build();
         content.append(&gtk::Label::builder().label(heading).xalign(0.0).wrap(true).css_classes(["title-2"]).build());
         content.append(&gtk::Label::builder().label(c.name.as_str()).xalign(0.0).css_classes(["dim-label"]).build());
-        content.append(
-            &gtk::Label::builder()
-                .label(format!(
-                    "{} {} deleted on {here}. <b>Delete</b> removes {them} from {other} too. <b>Restore</b> copies {them} back to {here}.",
-                    if total == 0 { "Folders".to_string() } else { files_text(total) },
-                    if total == 1 { "was" } else { "were" },
-                    them = if total == 1 { "it" } else { "them" }
-                ))
-                .use_markup(true)
-                .wrap(true)
-                .xalign(0.0)
-                .build(),
-        );
+        let hint = gtk::Label::builder().xalign(0.0).wrap(true).build();
+        content.append(&hint);
         let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
         let mut roots = Vec::new();
         for g in groups {
             let add = |w: &gtk::Widget| list.append(w);
-            roots.push(add_line(ui, &c.id, line_for(g, &c.name), Weak::new(), 0, &add));
+            roots.push(add_line(ui, &c.id, line_for(g, &c.name), &options, Weak::new(), 0, &add));
         }
+        hint.set_label(match roots.as_slice() {
+            [one] if !one.row.borrow().as_ref().is_some_and(|r| r.is::<adw::ExpanderRow>()) => "Select a resolution.",
+            _ => "Select a resolution for each item.",
+        });
         content.append(&list);
-        content.append(&gtk::Label::builder().label("Items without a choice stay waiting.").xalign(0.0).wrap(true).css_classes(["dim-label"]).build());
         let roots = Rc::new(roots);
         let all_delete = gtk::Button::builder().label("Delete all").build();
         let all_restore = gtk::Button::builder().label("Restore all").build();
         let apply = gtk::Button::builder().label("Apply").css_classes(["suggested-action"]).build();
         let bar = gtk::Box::builder().spacing(12).halign(gtk::Align::End).build();
-        bar.append(&all_delete);
-        bar.append(&all_restore);
+        if away.is_none() {
+            bar.append(&all_delete);
+            bar.append(&all_restore);
+        }
         bar.append(&apply);
         content.append(&bar);
         for (b, choice) in [(&all_delete, Choice::Delete), (&all_restore, Choice::Restore)] {

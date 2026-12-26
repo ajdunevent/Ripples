@@ -35,7 +35,23 @@ fn current() -> Option<Rc<Ui>> {
     UI.with(|u| u.borrow().clone())
 }
 
+/// The menus on deletion pages: a small box in a larger button. `var()` needs GTK 4.16.
+const CSS: &str = "
+.choice > button { background: none; box-shadow: none; min-width: 34px; min-height: 40px; padding: 0; margin: 0 -5px; }
+.choice > button image { border: 2px solid alpha(currentColor, 0.25); border-radius: 6px; padding: 2px; color: alpha(currentColor, 0.6); }
+.choice > button:hover image, .choice > button:checked image { background: alpha(currentColor, 0.1); }
+.choice > button image.chosen { border-color: @accent_bg_color; background: @accent_bg_color; color: @accent_fg_color; }
+.choice > button image.chosen { border-color: var(--accent-bg-color); background: var(--accent-bg-color); color: var(--accent-fg-color); }
+.choice checkbutton { padding: 0; }
+.choice check { min-width: 18px; min-height: 18px; -gtk-icon-size: 18px; margin: 0; }
+";
+
 pub fn startup(app: &adw::Application) {
+    if let Some(display) = gtk::gdk::Display::default() {
+        let css = gtk::CssProvider::new();
+        css.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+    }
     let about = gio::SimpleAction::new("about", None);
     about.connect_activate(|_, _| {
         if let Some(ui) = current() {

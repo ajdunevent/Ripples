@@ -68,6 +68,7 @@ fn main() {
         direction,
         rules: Rules::default(),
         names,
+        no_access: None,
         trash_local_deletes: flags.contains("--trash"),
     };
     let journal = Journal::open(&PathBuf::from(get("--journal"))).unwrap_or_else(|e| {

@@ -85,7 +85,11 @@ async fn take_from_old(bus: &gio::DBusConnection, mut s: Status) -> Result<State
 }
 
 fn from_status(s: &Status) -> State {
-    let mut shown: HashMap<String, u32> = s.connections.iter().filter(|c| !c.held.is_empty()).map(|c| (format!("mass-delete:{}", c.id), 0)).collect();
+    let mut shown: HashMap<String, u32> = s
+        .connections
+        .iter()
+        .flat_map(|c| c.held.iter().map(|g| (format!("mass-delete:{}{}", c.id, if g.away.is_some() { ":away" } else { "" }), 0)))
+        .collect();
     if s.connections.iter().any(|c| c.conflicts > 0) {
         shown.insert("conflicts".into(), 0);
     }

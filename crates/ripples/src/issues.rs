@@ -308,7 +308,7 @@ impl Deck {
 
     /// A deletion page for one connection and side; after Apply it is rebuilt with whatever
     /// is still held.
-    fn deletion_card(self: &Rc<Self>, conn: &str, side: &'static str) {
+    fn deletion_card(self: &Rc<Self>, conn: &str, side: &str) {
         let Some(c) = self.ui.status.borrow().connections.iter().find(|c| c.id == conn).cloned() else { return };
         let card = Rc::new(Card { kind: Kind::Deletions, state: Cell::new(State::Open), note: RefCell::default(), on_show: RefCell::default() });
         let holder = gtk::Box::builder().orientation(gtk::Orientation::Vertical).vexpand(true).build();
@@ -319,8 +319,8 @@ impl Deck {
         self.cards.borrow_mut().push(card);
     }
 
-    fn deletion_apply(self: &Rc<Self>, card: &Rc<Card>, holder: &gtk::Box, conn: &str, side: &'static str) -> crate::held::OnApply {
-        let (d, card, holder, conn) = (Rc::downgrade(self), card.clone(), holder.clone(), conn.to_string());
+    fn deletion_apply(self: &Rc<Self>, card: &Rc<Card>, holder: &gtk::Box, conn: &str, side: &str) -> crate::held::OnApply {
+        let (d, card, holder, conn, side) = (Rc::downgrade(self), card.clone(), holder.clone(), conn.to_string(), side.to_string());
         Rc::new(move |delete, restore, keep| {
             let Some(d) = d.upgrade() else { return };
             let Some(page) = holder.first_child() else { return };
@@ -328,20 +328,20 @@ impl Deck {
             card.state.set(State::Pending);
             d.update_summary();
             d.advance(d.index_of(&card));
-            let (dw, card, holder, conn) = (Rc::downgrade(&d), card.clone(), holder.clone(), conn.clone());
+            let (dw, card, holder, conn, side) = (Rc::downgrade(&d), card.clone(), holder.clone(), conn.clone(), side.clone());
             spawn(async move {
                 let r = match dw.upgrade() {
                     Some(d) => d.ui.daemon.decide_deletes(&conn, &delete, &restore, &keep).await,
                     None => return,
                 };
                 let Some(d) = dw.upgrade() else { return };
-                let rest = d.ui.status.borrow().connections.iter().find(|c| c.id == conn).filter(|c| c.held.iter().any(|g| g.deleted_on == side)).cloned();
+                let rest = d.ui.status.borrow().connections.iter().find(|c| c.id == conn).filter(|c| c.held.iter().any(|g| crate::held::page_of(g) == side)).cloned();
                 match (r, rest) {
                     (Ok(Applied::Done), Some(c)) => {
                         d.partly_resolved.set(d.partly_resolved.get() + 1);
                         card.state.set(State::Open);
-                        let on_apply = d.deletion_apply(&card, &holder, &conn, side);
-                        if let Some(fresh) = crate::held::page(&d.ui, &c, side, on_apply) {
+                        let on_apply = d.deletion_apply(&card, &holder, &conn, &side);
+                        if let Some(fresh) = crate::held::page(&d.ui, &c, &side, on_apply) {
                             while let Some(old) = holder.first_child() {
                                 holder.remove(&old);
                             }
@@ -385,8 +385,8 @@ impl Deck {
         let name_of = |id: &str| status.connections.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
 
         for c in status.connections.iter().filter(|c| !c.held.is_empty()) {
-            for side in crate::held::SIDES {
-                self.deletion_card(&c.id, side);
+            for side in crate::held::pages(c) {
+                self.deletion_card(&c.id, &side);
             }
         }
 

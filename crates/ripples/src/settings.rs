@@ -22,6 +22,7 @@ pub struct Page {
     notify_deletions: adw::SwitchRow,
     notify_sign_in: adw::SwitchRow,
     notify_connection: adw::SwitchRow,
+    limit_busy: adw::SwitchRow,
     metered: adw::SwitchRow,
     power: adw::SwitchRow,
     trash: adw::SwitchRow,
@@ -51,6 +52,7 @@ impl Page {
         for r in [&notify_server, &notify_conflicts, &notify_deletions, &notify_sign_in, &notify_connection] {
             notifications.add_row(r);
         }
+        let limit_busy = switch("Limit frequently changed files");
         let metered = switch("Pause on metered connections");
         let power = switch("Pause on power save mode");
         let trash = switch("Move removed files to Trash");
@@ -72,6 +74,7 @@ impl Page {
         let network = adw::PreferencesGroup::builder().title("Network").build();
         network.add(&bandwidth);
         network.add(&poll);
+        network.add(&limit_busy);
         network.add(&metered);
         network.add(&power);
         let storage = adw::PreferencesGroup::builder().title("Storage").build();
@@ -117,6 +120,7 @@ impl Page {
         bind(&notify_deletions, |c, v| c.notify_deletions = v);
         bind(&notify_sign_in, |c, v| c.notify_sign_in = v);
         bind(&notify_connection, |c, v| c.notify_connection = v);
+        bind(&limit_busy, |c, v| c.limit_busy_files = v);
         bind(&metered, |c, v| c.pause_on_metered = v);
         bind(&power, |c, v| c.pause_on_power_save_mode = v);
         bind(&trash, |c, v| c.move_deleted_to_trash = v);
@@ -164,6 +168,7 @@ impl Page {
             notify_deletions,
             notify_sign_in,
             notify_connection,
+            limit_busy,
             metered,
             power,
             trash,
@@ -184,6 +189,7 @@ impl Page {
         self.notify_deletions.set_active(c.notify_deletions);
         self.notify_sign_in.set_active(c.notify_sign_in);
         self.notify_connection.set_active(c.notify_connection);
+        self.limit_busy.set_active(c.limit_busy_files);
         self.metered.set_active(c.pause_on_metered);
         self.power.set_active(c.pause_on_power_save_mode);
         self.trash.set_active(c.move_deleted_to_trash);

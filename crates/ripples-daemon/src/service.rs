@@ -1,7 +1,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::{abortable, AbortHandle};
@@ -11,6 +14,7 @@ use ripples_core::dav::{DavClient, Endpoint};
 use ripples_core::engine::{ConnectionSpec, DeletedOn, Done, Engine, HeldGroupKind, Report, Resolution, RoundError, RoundOptions, TransferProgress, Tuning};
 use ripples_core::exclude::{Rules, NO_SYNC_FILENAME};
 use ripples_core::journal::{self, Journal, SkipKind};
+use ripples_core::mounts::Away;
 pub use ripples_ipc::{AccountInfo, AccountList, ConflictInfo, ConflictSides, ConnStatus, HeldDelete, HeldGroup, SideInfo, SkipInfo, Status};
 
 use crate::accounts::{self, Kind};
@@ -48,6 +52,8 @@ struct Pending {
     dirty: HashSet<String>,
     /// Runs despite a pause or a metered or power-saver hold.
     force: bool,
+    /// The user asked, so files that change all the time go too.
+    now: bool,
 }
 
 /// What one round left behind, for callers waiting on it.
@@ -167,12 +173,22 @@ fn deleted_on_name(d: DeletedOn) -> String {
 }
 
 fn held_delete(h: &ripples_core::engine::HeldDelete) -> HeldDelete {
-    HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on: deleted_on_name(h.deleted_on), files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total }
+    HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on: deleted_on_name(h.deleted_on), files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total, away: h.away.map(away_name) }
+}
+
+fn away_name(a: Away) -> String {
+    match a {
+        Away::NotMounted => "not-mounted",
+        Away::DifferentDisk => "different-disk",
+        Away::NoAccess => "no-access",
+    }
+    .into()
 }
 
 fn held_from(h: &HeldDelete) -> ripples_core::engine::HeldDelete {
     let deleted_on = if h.deleted_on == "local" { DeletedOn::Local } else { DeletedOn::Remote };
-    ripples_core::engine::HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on, files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total }
+    let away = [Away::NotMounted, Away::DifferentDisk, Away::NoAccess].into_iter().find(|a| h.away.as_deref() == Some(&away_name(*a)));
+    ripples_core::engine::HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on, files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total, away }
 }
 
 fn held_groups(engine: &Engine) -> Vec<HeldGroup> {
@@ -191,6 +207,7 @@ fn held_groups(engine: &Engine) -> Vec<HeldGroup> {
             deleted_on: deleted_on_name(g.deleted_on),
             files: g.files,
             members: g.members.iter().map(held_delete).collect(),
+            away: g.away.map(away_name),
         })
         .collect()
 }
@@ -231,6 +248,7 @@ struct Conn {
     status: RefCell<ConnStatus>,
     /// Told the outcome of the next round that starts.
     abort: RefCell<Option<AbortHandle>>,
+    held_back_timer: RefCell<Option<glib::SourceId>>,
     waiters: RefCell<Vec<futures_channel::oneshot::Sender<Result<RoundOutcome, String>>>>,
 }
 
@@ -300,6 +318,8 @@ pub struct Service {
     /// Notices that arrived during a round, judged once the round's writes are known.
     deferred_push: RefCell<Vec<Option<Vec<String>>>>,
     on_battery: Cell<bool>,
+    hashing: Cell<bool>,
+    stop_hashing: Arc<AtomicBool>,
     names: RefCell<NamePolicy>,
     /// Server, login, and password for the notifications app, when the server has it.
     notify_creds: RefCell<Option<(String, String, zeroize::Zeroizing<String>)>>,
@@ -371,6 +391,8 @@ impl Service {
                 deferred_push: RefCell::default(),
                 on_config: RefCell::default(),
                 on_battery: Cell::new(false),
+                hashing: Cell::new(false),
+                stop_hashing: Arc::default(),
                 names: RefCell::default(),
                 notify_creds: RefCell::default(),
                 notify_seen: Cell::new(i64::MAX),
@@ -418,6 +440,7 @@ impl Service {
         }
         svc.watch_window();
         svc.watch_updates();
+        svc.watch_mounts();
         {
             let w = Rc::downgrade(&svc);
             policy::watch_battery(move |b| {
@@ -553,6 +576,34 @@ impl Service {
             Err(e) => self.log.info(format!("updates won't be noticed: {e}")),
         }
         self.check_replaced();
+    }
+
+    fn watch_mounts(&self) {
+        let file = match std::fs::File::open(ripples_core::mounts::MOUNTINFO) {
+            Ok(f) => f,
+            Err(e) => return self.log.info(format!("mounted disks won't be noticed: {e}")),
+        };
+        let w = self.me.borrow().clone();
+        glib_unix::unix_fd_add_local(file.as_raw_fd(), glib::IOCondition::PRI, move |_, _| {
+            let _open = &file;
+            let Some(s) = w.upgrade() else { return glib::ControlFlow::Break };
+            for c in s.conns.borrow().values() {
+                let changed = c.engine.disks_changed();
+                if changed.is_empty() {
+                    continue;
+                }
+                for p in changed {
+                    s.watcher.rewatch(&c.cfg.id, &p);
+                }
+                {
+                    let mut p = c.pending.borrow_mut();
+                    p.any = true;
+                    p.full = true;
+                }
+                s.schedule(c, LOCAL_DEBOUNCE);
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     fn check_replaced(&self) {
@@ -769,6 +820,7 @@ impl Service {
                 c.remote_poll_interval_minutes = 0;
                 c.pause_on_metered = true;
                 c.pause_on_power_save_mode = true;
+                c.limit_busy_files = true;
             }
             a == b
         };
@@ -781,6 +833,11 @@ impl Service {
                 c.rate_limit().set_kib_per_sec(self.config.borrow().bandwidth_limit_kbps);
             }
             self.arm_poll();
+            if !self.config.borrow().limit_busy_files {
+                for c in self.conns.borrow().values() {
+                    self.release_held_back(c, c.engine.take_all_held_back());
+                }
+            }
             self.kick_all();
             self.emit_status();
             self.config_changed();
@@ -826,6 +883,9 @@ impl Service {
     }
 
     pub fn sync_now(&self) {
+        for c in self.conns.borrow().values() {
+            c.pending.borrow_mut().now = true;
+        }
         self.request_all(true);
     }
 
@@ -875,6 +935,9 @@ impl Service {
             // Its plan could undo changes made after the new round starts.
             if let Some(a) = c.abort.borrow_mut().take() {
                 a.abort();
+            }
+            if let Some(t) = c.held_back_timer.borrow_mut().take() {
+                t.remove();
             }
         }
         self.push.borrow_mut().take();
@@ -1039,7 +1102,7 @@ impl Service {
                 Err(e) => self.log.info(format!("[{}] journal import failed, starting fresh: {e}", c.name)),
             }
         }
-        let rules = Rules { global: crate::config::effective_patterns(&self.patterns.borrow()), connection: c.excluded_subpaths.clone() };
+        let rules = Rules { global: crate::config::effective_patterns(&self.patterns.borrow()), connection: c.excluded_subpaths.clone(), own: ripples_ipc::config::own_dirs_in(&c.local_path) };
         let spec = ConnectionSpec {
             local_root: c.local_path.clone(),
             remote_root: c.remote_subpath.trim_matches('/').to_string(),
@@ -1047,6 +1110,7 @@ impl Service {
             rules: rules.clone(),
             names: names.clone(),
             trash_local_deletes: config.move_deleted_to_trash,
+            no_access: ripples_ipc::config::no_access_in(&c.local_path),
         };
         let mut tuning = Tuning { max_file_size: config.max_file_size_bytes, ..Tuning::default() };
         if let Some(m) = chunk_max {
@@ -1063,6 +1127,7 @@ impl Service {
             Err(e) => self.log.info(format!("[{}] file watching unavailable: {e}; relying on periodic scans", c.name)),
         }
         let carried = self.carried.borrow_mut().connections.remove(&c.id).unwrap_or_default();
+        engine.disks_changed();
         engine.resume_held(carried.held.iter().map(held_from).collect());
         let status = ConnStatus {
             id: c.id.clone(),
@@ -1087,6 +1152,7 @@ impl Service {
             restore_deletes: RefCell::new(carried.restore),
             status: RefCell::new(status),
             abort: RefCell::default(),
+            held_back_timer: RefCell::default(),
             waiters: RefCell::default(),
         }))
     }
@@ -1128,7 +1194,45 @@ impl Service {
         if self.on_battery.replace(on) != on {
             self.log.debug(format!("on battery: {on}"));
             self.arm_poll();
+            self.stop_hashing.store(on, Ordering::Relaxed);
+            self.hash_older_files();
         }
+    }
+
+    /// Records hashes of files synced before 0.3.1, one at a time, while plugged in and idle.
+    fn hash_older_files(&self) {
+        if !self.may_hash() || self.hashing.replace(true) {
+            return;
+        }
+        let me = self.me();
+        glib::spawn_future_local(async move {
+            let conns: Vec<Rc<Conn>> = me.conns.borrow().values().cloned().collect();
+            for c in conns {
+                let mut n = 0;
+                let current = || me.conns.borrow().get(&c.cfg.id).is_some_and(|x| Rc::ptr_eq(x, &c));
+                while me.may_hash() && current() {
+                    let started = std::time::Instant::now();
+                    match c.engine.hash_next(&me.stop_hashing).await {
+                        Ok(true) => n += 1,
+                        Ok(false) => break,
+                        Err(e) => {
+                            me.log.detail_line(format!("[{}] hashing older files failed: {e}", c.cfg.name));
+                            break;
+                        }
+                    }
+                    // Leaves the disk free about half of the time.
+                    glib::timeout_future(started.elapsed()).await;
+                }
+                if n > 0 {
+                    me.log.detail_line(format!("[{}] looked at {} synced before 0.3.1", c.cfg.name, count(n, "file", "files")));
+                }
+            }
+            me.hashing.set(false);
+        });
+    }
+
+    fn may_hash(&self) -> bool {
+        !self.on_battery.get() && !self.frozen.get() && self.hold_reason().is_none() && !self.conns.borrow().values().any(|c| c.running.get())
     }
 
     fn push_event(&self, e: PushEvent) {
@@ -1182,12 +1286,18 @@ impl Service {
 
     fn local_change(&self, conn: &str, change: Change) {
         let Some(c) = self.conns.borrow().get(conn).cloned() else { return };
+        if matches!(&change, Change::File(f) if self.config.borrow().limit_busy_files && c.engine.is_held_back(f)) {
+            return;
+        }
         {
             let mut p = c.pending.borrow_mut();
             p.any = true;
             match change {
                 Change::Dir(d) => {
                     p.dirty.insert(d);
+                }
+                Change::File(f) => {
+                    p.dirty.insert(ripples_core::dav::path::parent(&f).to_string());
                 }
                 Change::Overflow => p.full = true,
             }
@@ -1246,7 +1356,7 @@ impl Service {
         }
         let p = std::mem::take(&mut *c.pending.borrow_mut());
         let waiters = std::mem::take(&mut *c.waiters.borrow_mut());
-        let opts = RoundOptions { full_local_scan: p.full, dirty: p.dirty, approve_deletes: c.approve_deletes.borrow().clone(), keep_excluded: c.keep_excluded.borrow().clone(), restore_deletes: std::mem::take(&mut *c.restore_deletes.borrow_mut()) };
+        let opts = RoundOptions { full_local_scan: p.full, limit_busy: self.config.borrow().limit_busy_files && !p.now, dirty: p.dirty, approve_deletes: c.approve_deletes.borrow().clone(), keep_excluded: c.keep_excluded.borrow().clone(), restore_deletes: std::mem::take(&mut *c.restore_deletes.borrow_mut()) };
         let _busy = self.busy();
         c.running.set(true);
         c.status.borrow_mut().syncing = true;
@@ -1276,7 +1386,12 @@ impl Service {
             let _ = w.send(outcome.clone());
         }
         match result {
-            Ok(r) => self.after_round(&c, r),
+            Ok(r) => {
+                if p.now && r.retry_after.is_some() {
+                    c.pending.borrow_mut().now = true;
+                }
+                self.after_round(&c, r);
+            }
             Err(e) => {
                 self.log.info(format!("[{}] round failed: {e}", c.cfg.name));
                 if matches!(&e, RoundError::Remote(d) if d.is_transient()) {
@@ -1303,6 +1418,7 @@ impl Service {
         if c.pending.borrow().any && c.timer.borrow().is_none() {
             self.schedule(&c, Duration::ZERO);
         }
+        self.hash_older_files();
         self.emit_status();
     }
 
@@ -1326,6 +1442,10 @@ impl Service {
                     Done::DeletedLocal { dir } => format!("deleted {}on this device: {p}", if *dir { "folder " } else { "" }),
                 });
             }
+        }
+        for (p, t) in &r.held_back {
+            let at = glib::DateTime::from_unix_local(*t).and_then(|d| d.format("%H:%M")).unwrap_or_default();
+            self.log.detail_line(format!("[{name}] {p} changes often; next upload at {at}"));
         }
         let t = &r.timing;
         let total = t.scan + t.plan + t.apply + t.finish;
@@ -1362,23 +1482,37 @@ impl Service {
         if r.errors.is_empty() {
             self.reachable();
         }
-        let held: u64 = r.held_deletes.iter().map(|h| h.files).sum();
-        if !r.held_deletes.is_empty() {
-            let key = format!("mass-delete:{}", c.cfg.id);
-            let before: HashSet<String> = c.status.borrow().held.iter().flat_map(|g| g.members.iter().map(|m| m.path.clone())).collect();
-            let excluding = r.held_deletes.iter().find(|h| h.excluded_total > 0 && !before.contains(&h.path));
-            if let Some(h) = excluding {
-                self.log.info(format!("[{name}] deleting {} is waiting for a decision: it holds {} on the server that this device doesn't sync", h.path, count(h.excluded_total as usize, "item", "items")));
-                let folder = ripples_core::dav::path::file_name(&h.path);
-                self.notify(Category::Deletions, &key, "Deletion waiting for confirmation", &format!("Deleting {folder} in {name} would also delete items this device doesn't sync. Open Ripples to review."));
-            } else if before.is_empty() {
-                self.log.info(format!("[{name}] {held} deletions are waiting for a decision"));
-                if !self.shown(&key) {
-                    self.notify(Category::Deletions, &key, "Deletions waiting for confirmation", &format!("{held} files would be deleted in {name}. Open Ripples to review."));
-                }
+        let before: HashSet<String> = c.status.borrow().held.iter().filter(|g| g.away.is_none()).flat_map(|g| g.members.iter().map(|m| m.path.clone())).collect();
+        let (away, held): (Vec<_>, Vec<_>) = r.held_deletes.iter().partition(|h| h.away.is_some());
+        let key = format!("mass-delete:{}", c.cfg.id);
+        if held.is_empty() {
+            self.withdraw(&key);
+        } else if let Some(h) = held.iter().find(|h| h.excluded_total > 0 && !before.contains(&h.path)) {
+            self.log.info(format!("[{name}] deleting {} is waiting for a decision: it holds {} on the server that this device doesn't sync", h.path, count(h.excluded_total as usize, "item", "items")));
+            let folder = ripples_core::dav::path::file_name(&h.path);
+            self.notify(Category::Deletions, &key, "Deletion waiting for confirmation", &format!("Deleting {folder} in {name} would also delete items this device doesn't sync. Open Ripples to review."));
+        } else if before.is_empty() {
+            let files: u64 = held.iter().map(|h| h.files).sum();
+            self.log.info(format!("[{name}] {files} deletions are waiting for a decision"));
+            if !self.shown(&key) {
+                self.notify(Category::Deletions, &key, "Deletions waiting for confirmation", &format!("{files} files would be deleted in {name}. Open Ripples to review."));
             }
-        } else {
-            self.withdraw(&format!("mass-delete:{}", c.cfg.id));
+        }
+        let key = format!("mass-delete:{}:away", c.cfg.id);
+        let known: HashSet<(String, Option<String>)> = c.status.borrow().held.iter().map(|g| (g.path.clone(), g.away.clone())).collect();
+        if away.is_empty() {
+            self.withdraw(&key);
+        }
+        for h in &away {
+            let why = h.away.map(away_name);
+            if known.contains(&(h.path.clone(), why.clone())) {
+                continue;
+            }
+            let title = ripples_ipc::away_title(why.as_deref().unwrap_or_default(), &h.path, name);
+            self.log.info(format!("[{name}] {title}; syncing it is on hold"));
+            if !self.shown(&key) {
+                self.notify(Category::Deletions, &key, &title, "Syncing it is on hold. Nothing is deleted unless you choose to.");
+            }
         }
         let overlaps = |a: &str| r.held_deletes.iter().any(|h| a.is_empty() || h.path == a || h.path.starts_with(&format!("{a}/")) || a.starts_with(&format!("{}/", h.path)));
         let unfinished = |a: &str| r.errors.iter().map(|(p, _)| p).chain(&r.deferred).any(|p| under_or_at(p, a));
@@ -1438,6 +1572,32 @@ impl Service {
             let wait = r.retry_after.unwrap_or(if r.errors.is_empty() { Duration::ZERO } else { Duration::from_secs(60) });
             self.schedule(c, wait.max(Duration::from_millis(500)));
         }
+        self.arm_held_back(c);
+    }
+
+    /// Wakes the connection when its next held back upload may go ahead.
+    fn arm_held_back(&self, c: &Rc<Conn>) {
+        if let Some(t) = c.held_back_timer.borrow_mut().take() {
+            t.remove();
+        }
+        let Some(after) = c.engine.next_due() else { return };
+        let (s, w) = (Rc::downgrade(&self.me()), Rc::downgrade(c));
+        *c.held_back_timer.borrow_mut() = Some(glib::timeout_add_local_once(after + Duration::from_secs(1), move || {
+            let (Some(s), Some(c)) = (s.upgrade(), w.upgrade()) else { return };
+            c.held_back_timer.borrow_mut().take();
+            s.release_held_back(&c, c.engine.take_due());
+        }));
+    }
+
+    fn release_held_back(&self, c: &Rc<Conn>, dirs: Vec<String>) {
+        if !dirs.is_empty() {
+            let mut p = c.pending.borrow_mut();
+            p.any = true;
+            p.dirty.extend(dirs);
+            drop(p);
+            self.schedule(c, Duration::ZERO);
+        }
+        self.arm_held_back(c);
     }
 
     /// Held deletes at or under `approve` paths go ahead, as do those under `keep`, which leave
@@ -1675,6 +1835,7 @@ impl Service {
             let mut p = c.pending.borrow_mut();
             p.any = true;
             p.force |= force;
+            p.now = true;
             p.dirty.extend(dirty.iter().cloned());
         }
         if !c.running.get() {

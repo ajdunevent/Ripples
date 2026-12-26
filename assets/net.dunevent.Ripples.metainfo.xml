@@ -73,6 +73,19 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.1" date="2026-12-26">
+      <description>
+        <ul>
+          <li>Ripples no longer syncs its own data when the home folder is synced. Each sync changed that data and started another sync, which could fill the server with old versions of it</li>
+          <li>A disk that isn't mounted no longer looks like deleted files, which could remove them from the server. Syncing that folder waits until the right disk is back</li>
+          <li>A deleted file no longer comes back because only its date changed on another device. To recognize this for files already synced, Ripples reads them once in the background while plugged in</li>
+          <li>Databases, logs, and other files that change all the time are uploaded less often. "Sync now" uploads them right away, and a setting turns this off</li>
+          <li>Other Flatpak apps' data in ~/.var/app can be synced</li>
+          <li>Each item on the pages about deleted files has a menu with "Wait" (the default), "Delete", and "Restore"</li>
+          <li>The official Nextcloud client's database and logs, app and browser caches, and more lock files are ignored by default</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-25">
       <description>
         <ul>

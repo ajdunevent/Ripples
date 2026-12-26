@@ -11,6 +11,8 @@ use ripples_core::exclude::{parse_no_sync, Rules, NO_SYNC_FILENAME, TEMP_FILE_PR
 pub enum Change {
     /// Connection-relative directory whose entries changed.
     Dir(String),
+    /// Contents or attributes of a file, by its path.
+    File(String),
     /// Events were lost; everything needs a full scan.
     Overflow,
 }
@@ -160,6 +162,17 @@ impl Watcher {
         rewalk(&mut st, conn, &abs);
     }
 
+    /// Watches the folder at `rel` anew, after something was mounted on it or unmounted.
+    pub fn rewatch(&self, conn: &str, rel: &str) {
+        let mut st = self.state.borrow_mut();
+        let Some(dir) = st.roots.get(conn).map(|r| if rel.is_empty() { r.path.clone() } else { r.path.join(rel) }) else { return };
+        if let Some(w) = st.by_path.remove(&dir) {
+            st.by_wd.remove(&w);
+            let _ = st.inotify.watches().remove(w);
+        }
+        rewalk(&mut st, conn, &dir);
+    }
+
     #[cfg(test)]
     pub fn watched_dirs(&self) -> usize {
         self.state.borrow().by_wd.len()
@@ -248,7 +261,10 @@ fn drain(state: &Rc<RefCell<State>>, handler: &Handler) {
                     }
                 }
             }
-            changes.push((conn, Change::Dir(rel)));
+            // SQLite recreates these with every transaction.
+            let path = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let removed = mask.intersects(EventMask::DELETE | EventMask::MOVED_FROM) && !ripples_core::churn::is_companion(&path);
+            changes.push((conn, if removed || mask.contains(EventMask::ISDIR) { Change::Dir(rel) } else { Change::File(path) }));
         }
     }
     {
@@ -293,7 +309,7 @@ mod tests {
             let seen: Rc<RefCell<Vec<(String, Change)>>> = Rc::default();
             let s = seen.clone();
             let w = Watcher::new(move |c, ch| s.borrow_mut().push((c.to_string(), ch))).unwrap();
-            let rules = Rules { global: vec![ripples_core::exclude::GlobalPattern { pattern: "node_modules/".into(), auto_removable: false }], connection: vec![] };
+            let rules = Rules { global: vec![ripples_core::exclude::GlobalPattern { pattern: "node_modules/".into(), auto_removable: false }], ..Rules::default() };
             assert_eq!(w.watch("c1", &root, rules, HashMap::new()).unwrap(), 3);
             let spin = |ms: u64| {
                 let end = std::time::Instant::now() + Duration::from_millis(ms);
@@ -305,14 +321,14 @@ mod tests {
             std::fs::write(root.join("a/b/f.txt"), "x").unwrap();
             std::fs::write(root.join("node_modules/ignored.js"), "x").unwrap();
             spin(200);
-            assert!(seen.borrow().contains(&("c1".into(), Change::Dir("a/b".into()))), "{:?}", seen.borrow());
+            assert!(seen.borrow().contains(&("c1".into(), Change::File("a/b/f.txt".into()))), "{:?}", seen.borrow());
             assert!(!seen.borrow().iter().any(|(_, c)| *c == Change::Dir("node_modules".into())));
             seen.borrow_mut().clear();
             std::fs::create_dir_all(root.join("a/new/deep")).unwrap();
             spin(200);
             std::fs::write(root.join("a/new/deep/g.txt"), "x").unwrap();
             spin(200);
-            assert!(seen.borrow().contains(&("c1".into(), Change::Dir("a/new/deep".into()))), "{:?}", seen.borrow());
+            assert!(seen.borrow().contains(&("c1".into(), Change::File("a/new/deep/g.txt".into()))), "{:?}", seen.borrow());
             std::fs::remove_dir_all(root.join("a/new")).unwrap();
             spin(200);
             assert_eq!(w.watched_dirs(), 3);

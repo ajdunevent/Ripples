@@ -2,6 +2,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::churn::{self, Churn};
 use crate::model::{LocalState, RemoteState, Row};
 
 const SCHEMA_VERSION: i64 = 1;
@@ -48,6 +49,14 @@ CREATE TABLE IF NOT EXISTS no_sync (
     names TEXT NOT NULL,
     PRIMARY KEY (path, local_side)
 );
+CREATE TABLE IF NOT EXISTS churn (
+    path TEXT PRIMARY KEY,
+    first INTEGER NOT NULL,
+    last INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    busy INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS disks (path TEXT PRIMARY KEY);
 ";
 
 const COLS: &str = "path, is_dir, l_size, l_mtime_ns, l_inode, r_etag, r_fileid, r_size, r_mtime, r_perms, hash";
@@ -320,7 +329,7 @@ impl Journal {
 
     pub fn delete_subtree(&self, path: &str) -> Result<()> {
         if path.is_empty() {
-            self.db.execute_batch("DELETE FROM items; DELETE FROM uploads; DELETE FROM conflicts; DELETE FROM no_sync;")?;
+            self.db.execute_batch("DELETE FROM items; DELETE FROM uploads; DELETE FROM conflicts; DELETE FROM no_sync; DELETE FROM churn;")?;
             return Ok(());
         }
         let lo = format!("{path}/");
@@ -353,6 +362,55 @@ impl Journal {
             }
             Ok(())
         })
+    }
+
+    /// Recent uploads counted under `key` (see `churn::key`).
+    pub fn churn(&self, key: &str) -> Result<Option<Churn>> {
+        Ok(self.db
+            .prepare_cached("SELECT first, last, count, busy FROM churn WHERE path = ?1")?
+            .query_row(params![key], |r| Ok(Churn { first: r.get(0)?, last: r.get(1)?, count: r.get(2)?, busy: r.get(3)? }))
+            .optional()?)
+    }
+
+    pub fn record_upload(&self, key: &str, now: i64) -> Result<()> {
+        let c = churn::uploaded(self.churn(key)?, now);
+        self.db
+            .prepare_cached("INSERT OR REPLACE INTO churn (path, first, last, count, busy) VALUES (?1, ?2, ?3, ?4, ?5)")?
+            .execute(params![key, c.first, c.last, c.count, c.busy])?;
+        Ok(())
+    }
+
+    /// Files without a hash, in path order after `after`.
+    pub fn unhashed(&self, after: &str, limit: u32) -> Result<Vec<(String, LocalState)>> {
+        let mut st = self.db.prepare_cached(&format!("SELECT {COLS} FROM items WHERE hash IS NULL AND is_dir = 0 AND path > ?1 ORDER BY path LIMIT ?2"))?;
+        let rows = st.query_map(params![after, limit], row_from)?.map(|r| r.map(|r| (r.path, r.local))).collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Records the hash of a file last synced as `local`.
+    pub fn set_hash(&self, path: &str, local: &LocalState, hash: u64) -> Result<()> {
+        self.db
+            .prepare_cached("UPDATE items SET hash = ?4 WHERE path = ?1 AND l_size = ?2 AND l_mtime_ns = ?3")?
+            .execute(params![path, local.size as i64, local.mtime_ns, hash as i64])?;
+        Ok(())
+    }
+
+    /// Folders last seen as separate disks.
+    pub fn disks(&self) -> Result<Vec<String>> {
+        let mut st = self.db.prepare_cached("SELECT path FROM disks")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn set_disk(&self, path: &str, is_disk: bool) -> Result<()> {
+        let sql = if is_disk { "INSERT OR IGNORE INTO disks (path) VALUES (?1)" } else { "DELETE FROM disks WHERE path = ?1" };
+        self.db.prepare_cached(sql)?.execute(params![path])?;
+        Ok(())
+    }
+
+    pub fn prune_churn(&self, now: i64) -> Result<()> {
+        self.db.prepare_cached("DELETE FROM churn WHERE last <= ?1 OR last > ?2")?.execute(params![now - churn::WINDOW, now])?;
+        Ok(())
     }
 
     pub fn upload(&self, path: &str) -> Result<Option<UploadInfo>> {
