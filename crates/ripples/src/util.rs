@@ -47,6 +47,16 @@ pub fn error(parent: &impl IsA<gtk::Widget>, heading: &str, body: &str) {
     d.present(Some(parent));
 }
 
+/// "a", "a and b", or "a, b, and c".
+pub fn list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
 /// True when the user picks the destructive response.
 pub async fn confirm(parent: &impl IsA<gtk::Widget>, heading: &str, body: &str, action: &str) -> bool {
     let d = adw::AlertDialog::new(Some(heading), Some(body));
@@ -56,4 +66,16 @@ pub async fn confirm(parent: &impl IsA<gtk::Widget>, heading: &str, body: &str, 
     d.set_default_response(Some("cancel"));
     d.set_close_response("cancel");
     d.choose_future(Some(parent)).await == "go"
+}
+
+/// The picked response: "keep", "delete", or "cancel".
+pub async fn keep_or_delete(parent: &impl IsA<gtk::Widget>, heading: &str, body: &str, keep: &str) -> glib::GString {
+    let d = adw::AlertDialog::new(Some(heading), Some(body));
+    d.set_heading_use_markup(false);
+    d.set_body_use_markup(false);
+    d.add_responses(&[("cancel", "Cancel"), ("delete", "Delete everything"), ("keep", keep)]);
+    d.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+    d.set_default_response(Some("cancel"));
+    d.set_close_response("cancel");
+    d.choose_future(Some(parent)).await
 }

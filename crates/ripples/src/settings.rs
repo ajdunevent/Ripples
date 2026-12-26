@@ -3,7 +3,6 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use adw::prelude::*;
-use glib::variant::ToVariant;
 use ripples_ipc::config::{
     AppConfig, CustomExcludePatterns, ExcludePattern, DEFAULT_EXCLUDE_PATTERNS, MAX_REMOTE_POLL_INTERVAL_MINUTES, MIN_REMOTE_POLL_INTERVAL_MINUTES,
 };
@@ -17,8 +16,6 @@ pub struct Page {
     /// Set while controls are being filled from config, so they don't write it back.
     loading: Rc<Cell<bool>>,
     login: adw::SwitchRow,
-    tray: adw::SwitchRow,
-    tray_dark: adw::SwitchRow,
     notifications: adw::ExpanderRow,
     notify_server: adw::SwitchRow,
     notify_conflicts: adw::SwitchRow,
@@ -45,9 +42,7 @@ fn spin(title: &str, subtitle: &str, lower: f64, upper: f64, step: f64) -> adw::
 impl Page {
     pub fn new(ui: Weak<Ui>) -> Self {
         let login = switch("Launch on system startup");
-        let tray = switch("Use system tray");
-        let tray_dark = switch("Dark icon");
-        let notifications = adw::ExpanderRow::builder().title("Notifications").subtitle("Conflicts, deletion concerns, & sign-in issues").use_markup(false).show_enable_switch(true).build();
+        let notifications = adw::ExpanderRow::builder().title("Notifications").subtitle("Conflicts, deletion concerns, and sign\u{2060}-\u{2060}in issues").use_markup(false).show_enable_switch(true).build();
         let notify_server = adw::SwitchRow::builder().title("Server notifications").subtitle("When available on compatible servers").build();
         let notify_conflicts = switch("Conflicts");
         let notify_deletions = switch("Deletion concerns");
@@ -57,7 +52,7 @@ impl Page {
             notifications.add_row(r);
         }
         let metered = switch("Pause on metered connections");
-        let power = switch("Pause on Power Save Mode");
+        let power = switch("Pause on power save mode");
         let trash = switch("Move removed files to Trash");
         let theming = switch("Apply server theming");
         let max_size = spin("Skip files larger than (MB)", "", 1.0, 100_000.0, 10.0);
@@ -72,8 +67,6 @@ impl Page {
 
         let general = adw::PreferencesGroup::builder().title("General").build();
         general.add(&login);
-        general.add(&tray);
-        general.add(&tray_dark);
         general.add(&theming);
         general.add(&notifications);
         let network = adw::PreferencesGroup::builder().title("Network").build();
@@ -107,8 +100,6 @@ impl Page {
             });
         };
         bind(&login, |c, v| c.launch_on_startup = v);
-        bind(&tray, |c, v| c.tray_enabled = v);
-        bind(&tray_dark, |c, v| c.tray_icon_dark = v);
         {
             let (ui, loading) = (ui.clone(), loading.clone());
             notifications.connect_enable_expansion_notify(move |r| {
@@ -130,7 +121,6 @@ impl Page {
         bind(&power, |c, v| c.pause_on_power_save_mode = v);
         bind(&trash, |c, v| c.move_deleted_to_trash = v);
         bind(&theming, |c, v| c.apply_server_theming = v);
-        tray.bind_property("active", &tray_dark, "sensitive").sync_create().build();
 
         let bind_spin = |row: &adw::SpinRow, set: fn(&mut AppConfig, f64)| {
             let (ui, loading) = (ui.clone(), loading.clone());
@@ -164,29 +154,10 @@ impl Page {
             });
         }
 
-        {
-            let tray = tray.clone();
-            spawn(async move {
-                let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await else { return };
-                let has = bus
-                    .call_future(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", Some(&("org.kde.StatusNotifierWatcher",).to_variant()), None, gio::DBusCallFlags::NONE, 5_000)
-                    .await
-                    .ok()
-                    .and_then(|v| v.get::<(bool,)>())
-                    .is_some_and(|(b,)| b);
-                if !has {
-                    tray.set_sensitive(false);
-                    tray.set_subtitle("No system tray detected on this desktop");
-                }
-            });
-        }
-
         Page {
             widget,
             loading,
             login,
-            tray,
-            tray_dark,
             notifications,
             notify_server,
             notify_conflicts,
@@ -207,8 +178,6 @@ impl Page {
         let c = ui.config.borrow();
         self.loading.set(true);
         self.login.set_active(c.launch_on_startup);
-        self.tray.set_active(c.tray_enabled);
-        self.tray_dark.set_active(c.tray_icon_dark);
         self.notifications.set_enable_expansion(c.notifications_enabled);
         self.notify_server.set_active(c.notify_server);
         self.notify_conflicts.set_active(c.notify_conflicts);
@@ -256,12 +225,12 @@ fn show_patterns(ui: &Rc<Ui>) {
     let content = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(12).margin_top(24).margin_bottom(24).margin_start(12).margin_end(12).build();
     content.append(&list);
     let scroller = gtk::ScrolledWindow::builder().child(&adw::Clamp::builder().child(&content).build()).hscrollbar_policy(gtk::PolicyType::Never).vexpand(true).build();
-    let add = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("Add Pattern").build();
+    let add = gtk::Button::builder().icon_name("list-add-symbolic").tooltip_text("Add pattern").build();
     let header = adw::HeaderBar::new();
     header.pack_start(&add);
     let tv = adw::ToolbarView::builder().content(&scroller).build();
     tv.add_top_bar(&header);
-    let dialog = adw::Dialog::builder().title("Ignored Filename Patterns").content_width(420).content_height(640).child(&tv).build();
+    let dialog = adw::Dialog::builder().title("Ignored filename patterns").content_width(420).content_height(640).child(&tv).build();
 
     let state: Rc<RefCell<CustomExcludePatterns>> = Rc::default();
     let render: Rc<RefCell<Option<Render>>> = Rc::default();
@@ -272,7 +241,7 @@ fn show_patterns(ui: &Rc<Ui>) {
             spawn(async move {
                 match ui.daemon.set_exclude_patterns(&p).await {
                     Ok(()) => *state.borrow_mut() = p,
-                    Err(e) => util::error(&dialog, "Couldn't Save Patterns", &e),
+                    Err(e) => util::error(&dialog, "Couldn't save patterns", &e),
                 }
                 if let Some(r) = render.borrow().as_ref() {
                     r();
@@ -297,7 +266,7 @@ fn show_patterns(ui: &Rc<Ui>) {
                     .title(if e.disabled { format!("<span alpha=\"55%\"><s>{title}</s></span>") } else { title })
                     .subtitle(if e.disabled { format!("<span alpha=\"55%\">{subtitle}</span>") } else { subtitle.to_string() })
                     .build();
-                let edit = util::row_suffix_button("document-edit-symbolic", "Edit Pattern");
+                let edit = util::row_suffix_button("document-edit-symbolic", "Edit pattern");
                 let (state, save, dialog) = (state.clone(), save.clone(), dialog.clone());
                 edit.connect_clicked(move |_| edit_pattern(&dialog, &state, &save, Some(e.clone())));
                 row.add_suffix(&edit);
@@ -354,7 +323,7 @@ fn edit_pattern(parent: &adw::Dialog, state: &Rc<RefCell<CustomExcludePatterns>>
 
     let cancel = gtk::Button::builder().label("Cancel").build();
     let confirm = gtk::Button::builder().label(if editing.is_some() { "Save" } else { "Add" }).css_classes(["suggested-action"]).sensitive(false).build();
-    let title = if editing.is_some() { "Edit Pattern" } else { "Add Pattern" };
+    let title = if editing.is_some() { "Edit pattern" } else { "Add pattern" };
     let header = adw::HeaderBar::builder().title_widget(&adw::WindowTitle::new(title, "")).show_start_title_buttons(false).show_end_title_buttons(false).build();
     header.pack_start(&cancel);
     if !builtin {
@@ -434,9 +403,9 @@ fn edit_pattern(parent: &adw::Dialog, state: &Rc<RefCell<CustomExcludePatterns>>
     }
     if let Some(e) = editing {
         let (label, destructive) = match (e.builtin, e.disabled) {
-            (true, false) => ("Disable This Pattern", true),
-            (true, true) => ("Enable This Pattern", false),
-            (false, _) => ("Remove This Pattern", true),
+            (true, false) => ("Disable this pattern", true),
+            (true, true) => ("Enable this pattern", false),
+            (false, _) => ("Remove this pattern", true),
         };
         let b = gtk::Button::builder().label(label).halign(gtk::Align::Center).css_classes(["pill", if destructive { "destructive-action" } else { "suggested-action" }]).margin_top(12).build();
         content.append(&b);

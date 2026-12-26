@@ -28,8 +28,8 @@ mod tests {
     fn defaults_match_0_1() {
         let c = AppConfig::default();
         assert_eq!(c.max_file_size_bytes, DEFAULT_MAX_FILE_SIZE_BYTES);
-        assert!(c.move_deleted_to_trash && c.pause_on_metered && c.pause_on_power_save_mode && c.tray_enabled && c.apply_server_theming);
-        assert!(!c.launch_on_startup && !c.tray_icon_dark);
+        assert!(c.move_deleted_to_trash && c.pause_on_metered && c.pause_on_power_save_mode && c.apply_server_theming);
+        assert!(!c.launch_on_startup);
         assert_eq!(c.remote_poll_interval_secs(), 300);
     }
 

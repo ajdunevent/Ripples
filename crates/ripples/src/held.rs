@@ -24,6 +24,7 @@ struct Node {
     /// A folder whose children are listed by the daemon when expanded.
     dir: Option<String>,
     files: u64,
+    excluded: RefCell<Excluded>,
     choice: Cell<Option<Choice>>,
     /// None until the line is expanded.
     children: RefCell<Option<Vec<Rc<Node>>>>,
@@ -41,9 +42,13 @@ impl Node {
         self.delete.set_active(self.choice.get() == Some(Choice::Delete));
         self.restore.set_active(self.choice.get() == Some(Choice::Restore));
         self.quiet.set(false);
+        let detail = match self.excluded.borrow().note() {
+            Some(n) => format!("{} \u{b7} {}", files_text(self.files), glib::markup_escape_text(&n)),
+            None => files_text(self.files),
+        };
         let mixed = self.is_mixed();
         if let Some(r) = self.row.borrow().as_ref().and_then(|r| r.downcast_ref::<adw::ExpanderRow>().cloned()) {
-            r.set_subtitle(&if mixed { format!("Mixed \u{b7} {}", files_text(self.files)) } else { files_text(self.files) });
+            r.set_subtitle(&if mixed { format!("Mixed \u{b7} {detail}") } else { detail });
         }
     }
 
@@ -74,13 +79,16 @@ impl Node {
     }
 
     /// Paths to send: a decided line stands for everything under it.
-    fn collect(&self, delete: &mut Vec<String>, restore: &mut Vec<String>) {
+    fn collect(&self, delete: &mut Vec<String>, restore: &mut Vec<String>, excluded: &mut Vec<Excluded>) {
         match self.choice.get() {
-            Some(Choice::Delete) => delete.extend(self.paths.iter().cloned()),
+            Some(Choice::Delete) => {
+                delete.extend(self.paths.iter().cloned());
+                excluded.push(self.excluded.borrow().clone());
+            }
             Some(Choice::Restore) => restore.extend(self.paths.iter().cloned()),
             None => {
                 for k in self.children.borrow().iter().flatten() {
-                    k.collect(delete, restore);
+                    k.collect(delete, restore, excluded);
                 }
             }
         }
@@ -95,6 +103,51 @@ fn files_text(n: u64) -> String {
     format!("{n} file{}", if n == 1 { "" } else { "s" })
 }
 
+/// Entries on the server that this device excludes and a delete would take along.
+#[derive(Clone, Default)]
+struct Excluded {
+    /// Folders holding them.
+    folders: Vec<String>,
+    /// Some of them, relative to their folder.
+    names: Vec<String>,
+    total: u64,
+}
+
+impl Excluded {
+    fn of(folder: &str, paths: &[String], total: u64) -> Self {
+        if total == 0 {
+            return Self::default();
+        }
+        let names = paths.iter().take(3).map(|x| x.strip_prefix(folder).unwrap_or(x).trim_matches('/').to_string()).collect();
+        Excluded { folders: vec![name_of(folder).to_string()], names, total }
+    }
+
+    fn sum<'a>(parts: impl IntoIterator<Item = &'a Excluded>) -> Self {
+        let mut out = Self::default();
+        for p in parts {
+            out.folders.extend(p.folders.iter().cloned());
+            out.names.extend(p.names.iter().cloned());
+            out.total += p.total;
+        }
+        out.names.truncate(3);
+        out
+    }
+
+    /// "Raw", "Raw and Old", or "Raw, Old, and 4 more".
+    fn list(&self) -> String {
+        let mut names = self.names.clone();
+        let more = self.total.saturating_sub(names.len() as u64);
+        if more > 0 {
+            names.push(format!("{more} more"));
+        }
+        util::list(&names)
+    }
+
+    fn note(&self) -> Option<String> {
+        (self.total > 0).then(|| format!("Also holds {}, which this device doesn't sync", self.list()))
+    }
+}
+
 /// A connection-relative path with dim separators and a bold last part.
 fn path_markup(path: &str) -> String {
     let parts: Vec<String> = path.split('/').map(|p| glib::markup_escape_text(p).to_string()).collect();
@@ -107,33 +160,42 @@ fn path_markup(path: &str) -> String {
         .join("<span alpha=\"55%\"> / </span>")
 }
 
+type Child = (String, bool, u64, Excluded);
+
 struct Line {
     title: String,
     subtitle: Option<String>,
     paths: Vec<String>,
     dir: Option<String>,
     files: u64,
-    /// Children known up front: (path, is_dir, files).
-    members: Option<Vec<(String, bool, u64)>>,
+    excluded: Excluded,
+    /// Children known up front: (path, is_dir, files, excluded).
+    members: Option<Vec<Child>>,
 }
 
 fn line_for(g: &HeldGroup, conn_name: &str) -> Line {
-    let members: Vec<(String, bool, u64)> = g.members.iter().map(|m| (m.path.clone(), m.is_dir, m.files)).collect();
+    let members: Vec<Child> = g.members.iter().map(|m| (m.path.clone(), m.is_dir, m.files, Excluded::of(&m.path, &m.excluded, m.excluded_total))).collect();
+    let excluded = Excluded::sum(members.iter().map(|m| &m.3));
     let paths = g.members.iter().map(|m| m.path.clone()).collect();
     match g.kind.as_str() {
-        "contents" => Line { title: format!("Contents of {}", path_markup(&g.path)), subtitle: None, paths, dir: None, files: g.files, members: Some(members) },
+        "contents" => Line { title: format!("Contents of {}", path_markup(&g.path)), subtitle: None, paths, dir: None, files: g.files, excluded, members: Some(members) },
         "everything" => Line {
             title: format!("Everything in {}", glib::markup_escape_text(conn_name)),
             subtitle: None,
             paths,
             dir: None,
             files: g.files,
+            excluded,
             members: Some(members),
         },
         "files" => {
-            let names: Vec<&str> = g.members.iter().map(|m| name_of(&m.path)).collect();
-            let shown = if names.len() > 4 { format!("{}, and {} more", names[..3].join(", "), names.len() - 3) } else { names.join(", ") };
-            Line { title: format!("{} in {}", files_text(g.files), path_markup(&g.path)), subtitle: Some(shown), paths, dir: None, files: g.files, members: None }
+            let mut names: Vec<String> = g.members.iter().map(|m| name_of(&m.path).to_string()).collect();
+            if names.len() > 4 {
+                let more = format!("{} more", names.len() - 3);
+                names.splice(3.., [more]);
+            }
+            let shown = util::list(&names);
+            Line { title: format!("{} in {}", files_text(g.files), path_markup(&g.path)), subtitle: Some(shown), paths, dir: None, files: g.files, excluded, members: None }
         }
         _ => {
             let is_dir = g.members.first().is_some_and(|m| m.is_dir);
@@ -143,6 +205,7 @@ fn line_for(g: &HeldGroup, conn_name: &str) -> Line {
                 paths,
                 dir: is_dir.then(|| g.path.clone()),
                 files: g.files,
+                excluded,
                 members: None,
             }
         }
@@ -160,6 +223,7 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32,
         paths: line.paths,
         dir: line.dir,
         files: line.files,
+        excluded: RefCell::new(line.excluded),
         choice: Cell::new(inherited),
         children: RefCell::new(None),
         parent,
@@ -198,7 +262,17 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32,
                 let kids = match (members, &n.dir) {
                     (Some(m), _) => m,
                     (None, Some(dir)) => match ui.daemon.synced_children(&conn, dir).await {
-                        Ok(k) => k,
+                        Ok(k) => {
+                            let excluded = if n.excluded.borrow().total > 0 { ui.daemon.excluded_under(&conn, dir).await } else { Vec::new() };
+                            let under = |p: &str| excluded.iter().filter(|x| x.strip_prefix(p).is_some_and(|r| r.starts_with('/'))).cloned().collect::<Vec<_>>();
+                            k.into_iter()
+                                .map(|(p, d, f)| {
+                                    let x = under(&p);
+                                    let e = Excluded::of(&p, &x, x.len() as u64);
+                                    (p, d, f, e)
+                                })
+                                .collect()
+                        }
                         Err(e) => {
                             r.add_row(&adw::ActionRow::builder().title(e.as_str()).use_markup(false).sensitive(false).build());
                             return;
@@ -207,13 +281,14 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32,
                     (None, None) => Vec::new(),
                 };
                 let mut nodes = Vec::new();
-                for (p, d, f) in kids {
+                for (p, d, f, excluded) in kids {
                     let line = Line {
                         title: format!("<b>{}</b>", glib::markup_escape_text(name_of(&p))),
                         subtitle: (!d).then(String::new),
                         paths: vec![p.clone()],
                         dir: d.then(|| p.clone()),
                         files: f,
+                        excluded,
                         members: None,
                     };
                     let add_row = |w: &gtk::Widget| r.add_row(w);
@@ -240,13 +315,13 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, parent: Weak<Node>, depth: u32,
 
 pub const SIDES: [&str; 2] = ["local", "remote"];
 
-/// Chosen paths to delete and to restore.
-pub type OnApply = Rc<dyn Fn(Vec<String>, Vec<String>)>;
+/// Chosen paths to delete, to restore, and to delete except for what this device excludes.
+pub type OnApply = Rc<dyn Fn(Vec<String>, Vec<String>, Vec<String>)>;
 
 /// The deck page for `c`'s held deletions on `side`, if any. `on_apply` gets the choices
 /// once confirmed.
 pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Option<gtk::Widget> {
-    let heading = if side == "local" { "Deleted on This Device" } else { "Deleted on the Server" };
+    let heading = if side == "local" { "Deleted on this device" } else { "Deleted on the server" };
     {
         let groups: Vec<&HeldGroup> = c.held.iter().filter(|g| g.deleted_on == side).collect();
         if groups.is_empty() {
@@ -261,7 +336,7 @@ pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Optio
             &gtk::Label::builder()
                 .label(format!(
                     "{} {} deleted on {here}. <b>Delete</b> removes {them} from {other} too. <b>Restore</b> copies {them} back to {here}.",
-                    files_text(total),
+                    if total == 0 { "Folders".to_string() } else { files_text(total) },
                     if total == 1 { "was" } else { "were" },
                     them = if total == 1 { "it" } else { "them" }
                 ))
@@ -279,8 +354,8 @@ pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Optio
         content.append(&list);
         content.append(&gtk::Label::builder().label("Items without a choice stay waiting.").xalign(0.0).wrap(true).css_classes(["dim-label"]).build());
         let roots = Rc::new(roots);
-        let all_delete = gtk::Button::builder().label("Delete All").build();
-        let all_restore = gtk::Button::builder().label("Restore All").build();
+        let all_delete = gtk::Button::builder().label("Delete all").build();
+        let all_restore = gtk::Button::builder().label("Restore all").build();
         let apply = gtk::Button::builder().label("Apply").css_classes(["suggested-action"]).build();
         let bar = gtk::Box::builder().spacing(12).halign(gtk::Align::End).build();
         bar.append(&all_delete);
@@ -296,19 +371,37 @@ pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Optio
             });
         }
         apply.connect_clicked(move |b| {
-            let (mut delete, mut restore) = (Vec::new(), Vec::new());
+            let (mut delete, mut restore, mut excluded) = (Vec::new(), Vec::new(), Vec::new());
             for r in roots.iter() {
-                r.collect(&mut delete, &mut restore);
+                r.collect(&mut delete, &mut restore, &mut excluded);
             }
             if delete.is_empty() && restore.is_empty() {
                 return;
             }
+            let excluded = Excluded::sum(&excluded);
             let (on_apply, b) = (on_apply.clone(), b.clone());
             spawn(async move {
-                if !delete.is_empty() && !util::confirm(&b, "Delete Files?", &format!("The chosen items are removed from {other} too."), "Delete").await {
+                if excluded.total > 0 {
+                    let list = excluded.list();
+                    let (heading, keep) = match excluded.total {
+                        1 => (format!("Delete {list} too?"), format!("Keep {list}")),
+                        _ => ("Delete unsynced items too?".to_string(), "Keep unsynced items".to_string()),
+                    };
+                    let body = match excluded.folders.as_slice() {
+                        [one] => format!("{one} also holds {list}, which this device doesn't sync."),
+                        _ => format!("The chosen folders also hold {list}, which this device doesn't sync."),
+                    };
+                    match util::keep_or_delete(&b, &heading, &body, &keep).await.as_str() {
+                        "keep" => on_apply(Vec::new(), restore, delete),
+                        "delete" => on_apply(delete, restore, Vec::new()),
+                        _ => {}
+                    }
                     return;
                 }
-                on_apply(delete, restore);
+                if !delete.is_empty() && !util::confirm(&b, "Delete files?", &format!("The chosen items are removed from {other} too."), "Delete").await {
+                    return;
+                }
+                on_apply(delete, restore, Vec::new());
             });
         });
         let clamp = adw::Clamp::builder().maximum_size(600).child(&content).build();

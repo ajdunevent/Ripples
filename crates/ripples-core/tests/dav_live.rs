@@ -1,4 +1,4 @@
-//! Live WebDAV scenario. Skipped unless RIPPLES_DAV_URL, RIPPLES_DAV_USER and RIPPLES_DAV_PASS
+//! Live WebDAV scenario. Skipped unless RIPPLES_DAV_URL, RIPPLES_DAV_USER, and RIPPLES_DAV_PASS
 //! are set. RIPPLES_DAV_UPLOADS enables the chunking v2 part. Works under ripples-next-test/.
 
 use std::cell::Cell;

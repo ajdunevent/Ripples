@@ -71,6 +71,8 @@ pub struct RoundOptions {
     pub dirty: HashSet<String>,
     /// Held deletes at or under these paths go ahead.
     pub approve_deletes: Vec<String>,
+    /// Like `approve_deletes`, but entries excluded on this device stay on the server.
+    pub keep_excluded: Vec<String>,
     /// Held deletes at or under these paths are undone instead.
     pub restore_deletes: Vec<String>,
 }
@@ -89,6 +91,9 @@ pub struct HeldDelete {
     pub is_dir: bool,
     pub deleted_on: DeletedOn,
     pub files: u64,
+    /// Some of the excluded server entries that would be deleted along with it, and how many there are.
+    pub excluded: Vec<String>,
+    pub excluded_total: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +147,7 @@ pub struct Report {
     pub deferred: Vec<String>,
     /// Local directories that need rescanning next round.
     pub dirty_again: HashSet<String>,
-    /// Server file ids this round created, changed, moved or deleted.
+    /// Server file ids this round created, changed, moved, or deleted.
     pub written_fileids: Vec<String>,
     /// Every completed action with its path, in the order done.
     pub done: Vec<(Done, String)>,
@@ -265,7 +270,8 @@ struct Discovery {
     remote_no_sync: Vec<(String, HashSet<String>)>,
     items: Vec<Item>,
     keeps_local: HashSet<String>,
-    keeps_remote: HashSet<String>,
+    /// Excluded server entries in directories deleted on this device.
+    excluded_remote: Vec<String>,
     /// Remote directories listed this round, with the ETag seen.
     listed: Vec<(String, Option<String>)>,
     excluded_rows: Vec<String>,
@@ -276,6 +282,13 @@ struct Discovery {
     failed: Vec<(String, String)>,
     partials: HashMap<String, Vec<String>>,
 }
+
+struct GoneDir {
+    etag: Option<String>,
+    excluded: Vec<String>,
+}
+
+const EXCLUDED_SHOWN: usize = 3;
 
 fn under_or_at(p: &str, dir: &str) -> bool {
     dir.is_empty() || p == dir || p.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
@@ -305,6 +318,8 @@ pub struct Engine {
     /// Once the guard trips, deletes stay held until decided, even when fewer remain.
     holding: std::cell::Cell<bool>,
     held: RefCell<Vec<HeldDelete>>,
+    /// Server directories listed since they were deleted here.
+    gone_dirs: RefCell<HashMap<String, GoneDir>>,
     progress: RefCell<Option<ProgressHandler>>,
     on_changes: RefCell<Option<Rc<dyn Fn()>>>,
     written: RefCell<Vec<String>>,
@@ -323,6 +338,7 @@ impl Engine {
             upload_seen: RefCell::default(),
             missing_seen: RefCell::default(),
             holding: Default::default(),
+            gone_dirs: RefCell::default(),
             held: RefCell::default(),
             written: RefCell::default(),
             root_ids: RefCell::default(),
@@ -507,6 +523,30 @@ impl Engine {
         self.journal.skipped().unwrap_or_default()
     }
 
+    pub fn held(&self) -> Vec<HeldDelete> {
+        self.held.borrow().clone()
+    }
+
+    /// Goes on holding deletes another engine for this connection held.
+    pub fn resume_held(&self, held: Vec<HeldDelete>) {
+        let now = Instant::now();
+        let settled = now.checked_sub(self.tuning.delete_settle).unwrap_or(now);
+        self.missing_seen.borrow_mut().extend(held.iter().map(|h| (h.path.clone(), settled)));
+        self.holding.set(held.iter().any(|h| h.excluded_total == 0));
+        *self.held.borrow_mut() = held;
+    }
+
+    /// Excluded server entries under a folder deleted on this device.
+    pub fn excluded_under(&self, dir: &str) -> Vec<String> {
+        let mut out: Vec<String> = self.gone_dirs.borrow().values().flat_map(|g| g.excluded.iter().filter(|x| under_or_at(x, dir)).cloned()).collect();
+        out.sort();
+        out
+    }
+
+    pub fn is_synced(&self, rel: &str) -> bool {
+        self.journal.get(rel).ok().flatten().is_some()
+    }
+
     /// Both sides of `rel` as they are now.
     pub async fn sides(&self, rel: &str) -> Result<(Option<LocalState>, Option<RemoteState>), RoundError> {
         let local = match local::stat(&self.local_path(rel))? {
@@ -610,6 +650,14 @@ impl Engine {
 
         // Names a changed `.no-sync` stops excluding were never recorded, so the other side is listed too.
         let (mut ls, mut rs) = (ls, rs);
+        // A change inside a folder without a row, such as one holding only excluded entries.
+        let untracked_child = |p: &String| {
+            let rest = if dir.is_empty() { Some(p.as_str()) } else { p.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) };
+            rest.and_then(|r| r.split('/').next()).is_some_and(|n| !n.is_empty() && !base.contains_key(n))
+        };
+        if ls == Side::Journal && dirty.iter().any(untracked_child) {
+            ls = Side::Live;
+        }
         if ls == Side::Live && rs == Side::Journal {
             let p = self.local_path(&path::join(dir, NO_SYNC_FILENAME));
             let names = local::blocking(move || std::fs::read_to_string(p).map(|t| exclude::parse_no_sync(&t)).unwrap_or_default()).await;
@@ -706,9 +754,11 @@ impl Engine {
                     localm.insert(n.clone(), LocalEntry::Item(r.local.clone()));
                 }
             }
-            Side::Absent => {}
+            Side::Absent => no_sync.extend(self.journal.no_sync(dir, true)?),
         }
 
+        let mut excluded_here = Vec::new();
+        let mut untracked_here = false;
         let names: BTreeSet<&String> = base.keys().chain(remote.keys()).chain(localm.keys()).collect();
         let rules = self.spec.borrow().rules.clone();
         for name in names {
@@ -734,7 +784,7 @@ impl Engine {
                         d.keeps_local.insert(dir.to_string());
                     }
                     if r.is_some() {
-                        d.keeps_remote.insert(dir.to_string());
+                        excluded_here.push(rel.clone());
                     }
                 }
                 if b.is_some() {
@@ -745,6 +795,7 @@ impl Engine {
 
             if b.is_none() && r.is_none() && l.is_some() {
                 if let Some(why) = self.spec.borrow().names.violation(name) {
+                    d.keeps_local.insert(dir.to_string());
                     d.refused.push((rel, why));
                     continue;
                 }
@@ -752,6 +803,14 @@ impl Engine {
 
             if is_dir {
                 let child_rs = match r {
+                    // Its excluded entries aren't in the journal, and deleting it would take them along.
+                    Some(rr) if rr.is_dir && l.is_none() && b.is_some() => match self.gone_dirs.borrow().get(&rel) {
+                        Some(g) if g.etag == rr.etag || (rr.etag.is_none() && rs == Side::Journal) => {
+                            d.excluded_remote.extend(g.excluded.iter().cloned());
+                            Side::Journal
+                        }
+                        _ => Side::Live,
+                    },
                     Some(rr) if rr.is_dir => match rs {
                         Side::Live if b.is_none_or(|b| !b.is_dir() || b.remote.etag.is_none() || b.remote.etag != rr.etag) => Side::Live,
                         _ => Side::Journal,
@@ -761,7 +820,8 @@ impl Engine {
                 let dirty_here = dirty.iter().any(|p| under_or_at(p, &rel));
                 let child_ls = match &l {
                     Some(ll) if ll.is_dir => {
-                        if dirty.contains(&rel) || (ls == Side::Live && (full || b.is_none_or(|b| !b.is_dir()))) {
+                        // A folder about to be deleted is read, since excluded and new files aren't in the journal.
+                        if r.is_none() || dirty.contains(&rel) || (ls == Side::Live && (full || b.is_none_or(|b| !b.is_dir()))) {
                             Side::Live
                         } else {
                             Side::Journal
@@ -775,7 +835,17 @@ impl Engine {
                     stack.push((rel.clone(), child_ls, child_rs));
                 }
             }
+            untracked_here |= b.is_none() && r.is_some();
             d.items.push(Item { path: rel, base: b.cloned(), local: l, remote: r.cloned(), parent_perms: dir_perms.clone() });
+        }
+        if ls != Side::Absent {
+            self.gone_dirs.borrow_mut().remove(dir);
+        } else if rs == Side::Live {
+            if !untracked_here {
+                let etag = d.listed.iter().rev().find(|(p, _)| p == dir).and_then(|(_, e)| e.clone());
+                self.gone_dirs.borrow_mut().insert(dir.to_string(), GoneDir { etag, excluded: excluded_here.clone() });
+            }
+            d.excluded_remote.append(&mut excluded_here);
         }
         Ok(())
     }
@@ -796,7 +866,7 @@ impl Engine {
         for m in lm {
             let (Some(from), Some(to)) = (by_path.get(m.from.as_str()), by_path.get(m.to.as_str())) else { continue };
             let base = from.base.as_ref().unwrap();
-            let remote_intact = from.remote.as_ref().is_some_and(|r| r.same_as(&base.remote));
+            let remote_intact = from.remote.as_ref().is_some_and(|r| r.unedited_since(&base.remote));
             if !remote_intact || to.remote.is_some() || self.journal.conflict(&m.from)?.is_some() {
                 continue;
             }
@@ -859,7 +929,7 @@ impl Engine {
             .collect()
     }
 
-    /// File ids of synced directories, the connection root and its ancestors; notify_push
+    /// File ids of synced directories, the connection root, and its ancestors; notify_push
     /// lists these alongside the file that changed.
     pub fn directory_fileids(&self) -> HashSet<String> {
         let mut ids: HashSet<String> = self.root_ids.borrow().clone().unwrap_or_default();
@@ -940,6 +1010,12 @@ impl Engine {
             }
             let decision = reconcile::decide(i.base.as_ref(), i.local.as_ref(), i.remote.as_ref(), direction);
             if decision == Decision::Noop {
+                // Moves are recognized by the recorded inode.
+                if let (Some(b), Some(l)) = (&i.base, &i.local) {
+                    if l.inode != b.local.inode {
+                        self.journal.upsert(&Row { local: l.clone(), ..b.clone() })?;
+                    }
+                }
                 continue;
             }
             let is_dir = i.local.as_ref().is_some_and(|l| l.is_dir) || i.remote.as_ref().is_some_and(|r| r.is_dir) || i.base.as_ref().is_some_and(|b| b.is_dir());
@@ -976,7 +1052,8 @@ impl Engine {
             plan.push(Planned { path: i.path.clone(), is_dir, decision });
         }
         drop(rechecked);
-        let mut plan = reconcile::rollup(plan, &d.keeps_remote, &d.keeps_local, direction);
+        let keeps_remote: HashSet<String> = d.excluded_remote.iter().map(|x| path::parent(x).to_string()).collect();
+        let mut plan = reconcile::rollup(plan, &keeps_remote, &d.keeps_local, direction);
 
         let now = Instant::now();
         let mut kept = Vec::with_capacity(plan.len());
@@ -984,6 +1061,12 @@ impl Engine {
         let by_path: HashMap<&str, &Item> = d.items.iter().map(|i| (i.path.as_str(), i)).collect();
         for p in plan.drain(..) {
             match &p.decision {
+                // What it holds isn't known.
+                Decision::DeleteRemote | Decision::DeleteLocal if d.failed.iter().any(|(f, _)| under_or_at(f, &p.path)) => {
+                    still_missing.insert(p.path.clone());
+                    deferred.push(p.path.clone());
+                    continue;
+                }
                 Decision::DeleteRemote | Decision::DeleteLocal => {
                     still_missing.insert(p.path.clone());
                     let first = *self.missing_seen.borrow_mut().entry(p.path.clone()).or_insert(now);
@@ -1015,6 +1098,10 @@ impl Engine {
                         continue;
                     }
                 }
+                Decision::KeepForNow => {
+                    deferred.push(p.path.clone());
+                    continue;
+                }
                 _ => {}
             }
             kept.push(p);
@@ -1022,6 +1109,7 @@ impl Engine {
         self.missing_seen.borrow_mut().retain(|k, _| still_missing.contains(k) || !by_path.contains_key(k.as_str()));
 
         let covered = |p: &str, list: &[String]| list.iter().any(|a| under_or_at(p, a.trim_matches('/')));
+        let approved: Vec<String> = opts.approve_deletes.iter().chain(&opts.keep_excluded).cloned().collect();
         let mut extra = Vec::new();
         for p in kept.iter().filter(|p| p.decision.is_delete()) {
             // Decisions finer than a held folder delete apply to that part of it now.
@@ -1033,8 +1121,8 @@ impl Engine {
                 report.dirty_again.insert(path::parent(at).to_string());
                 deferred.push(at.to_string());
             }
-            if p.is_dir && !covered(&p.path, &opts.approve_deletes) {
-                for a in opts.approve_deletes.iter().map(|a| a.trim_matches('/')).filter(|a| under_or_at(a, &p.path) && *a != p.path) {
+            if p.is_dir && !covered(&p.path, &approved) {
+                for a in approved.iter().map(|a| a.trim_matches('/')).filter(|a| under_or_at(a, &p.path) && *a != p.path) {
                     match self.journal.get(a)? {
                         Some(row) if by_path.contains_key(a) => extra.push(Planned { path: a.to_string(), is_dir: row.is_dir(), decision: p.decision.clone() }),
                         // Not examined this round; listing it next round makes it plannable.
@@ -1050,26 +1138,35 @@ impl Engine {
             }
         }
         kept.retain(|p| !(p.decision.is_delete() && covered(&p.path, &opts.restore_deletes)));
-        let open: Vec<&Planned> = kept.iter().filter(|p| p.decision.is_delete() && !covered(&p.path, &opts.approve_deletes)).collect();
+        let open: Vec<&Planned> = kept.iter().filter(|p| p.decision.is_delete() && !covered(&p.path, &approved)).collect();
         let open_files = open.iter().map(|p| if p.is_dir { self.journal.file_count(&p.path).unwrap_or(0) } else { 1 }).sum::<u64>();
         let total = self.journal.file_count("")?;
         let hold = open_files > 0 && (self.holding.get() || open_files >= total || open_files > self.tuning.mass_delete_threshold);
-        if hold {
-            for p in &open {
+        let excluded_in = |p: &Planned| d.excluded_remote.iter().filter(|x| p.is_dir && p.decision == Decision::DeleteRemote && under_or_at(x, &p.path)).cloned().collect::<Vec<_>>();
+        let open: Vec<(&Planned, Vec<String>)> = open.into_iter().map(|p| (p, excluded_in(p))).filter(|(_, x)| hold || !x.is_empty()).collect();
+        if !open.is_empty() {
+            for (p, excluded) in &open {
                 report.held_deletes.push(HeldDelete {
                     path: p.path.clone(),
                     is_dir: p.is_dir,
                     deleted_on: if matches!(p.decision, Decision::DeleteRemote) { DeletedOn::Local } else { DeletedOn::Remote },
                     files: if p.is_dir { self.journal.file_count(&p.path).unwrap_or(0) } else { 1 },
+                    excluded: excluded.iter().take(EXCLUDED_SHOWN).cloned().collect(),
+                    excluded_total: excluded.len() as u64,
                 });
                 deferred.push(p.path.clone());
             }
-            let held: HashSet<String> = open.iter().map(|p| p.path.clone()).collect();
+            let held: HashSet<String> = open.iter().map(|(p, _)| p.path.clone()).collect();
             kept.retain(|p| !held.contains(&p.path));
         }
         self.holding.set(hold);
         *self.held.borrow_mut() = report.held_deletes.clone();
         kept.extend(extra);
+        for p in kept.iter_mut().filter(|p| p.is_dir && p.decision == Decision::DeleteRemote && covered(&p.path, &opts.keep_excluded)) {
+            if d.excluded_remote.iter().any(|x| under_or_at(x, &p.path)) {
+                p.decision = Decision::DeleteSynced;
+            }
+        }
         Ok(kept)
     }
 
@@ -1112,7 +1209,7 @@ impl Engine {
                     }
                 }
                 Decision::Upload(_) | Decision::Download | Decision::Compare { .. } => transfers.push(p),
-                Decision::DeleteRemote | Decision::DeleteLocal => deletes.push(p),
+                Decision::DeleteRemote | Decision::DeleteSynced | Decision::DeleteLocal => deletes.push(p),
                 Decision::Forget => {
                     if let Err(e) = self.journal.delete_subtree(&p.path) {
                         fail(&p.path, e.to_string(), &mut failed);
@@ -1134,7 +1231,7 @@ impl Engine {
                         report_cell.borrow_mut().new_conflicts.push(p.path.clone());
                     }
                 }
-                Decision::Noop => {}
+                Decision::Noop | Decision::KeepForNow => {}
             }
         }
 
@@ -1204,12 +1301,18 @@ impl Engine {
         for p in deletes {
             let item = by_path[p.path.as_str()];
             let files = self.journal.subtree(&p.path).map(|rows| rows.iter().filter(|r| !r.is_dir()).count() as u32).unwrap_or(0);
-            let r = if p.decision == Decision::DeleteRemote { self.delete_remote(item).await } else { self.delete_local(item).await };
+            let r = match p.decision {
+                Decision::DeleteRemote => self.delete_remote(item).await,
+                Decision::DeleteSynced => self.delete_synced(&p.path, d, &by_path, &report_cell).await,
+                _ => self.delete_local(item).await,
+            };
             match r {
                 Ok(()) => {
                     let mut rc = report_cell.borrow_mut();
                     let dir = item.base.as_ref().is_some_and(|b| b.is_dir());
-                    if p.decision == Decision::DeleteRemote {
+                    if p.decision == Decision::DeleteSynced {
+                        // Counted item by item.
+                    } else if p.decision == Decision::DeleteRemote {
                         rc.remote_deletes += 1;
                         rc.remote_deleted_files += files;
                         rc.done.push((Done::DeletedRemote { dir }, p.path.clone()));
@@ -1426,7 +1529,30 @@ impl Engine {
             Err(e) => return Err(e.into()),
         }
         self.wrote(r.fileid.as_deref());
+        self.gone_dirs.borrow_mut().retain(|p, _| !under_or_at(p, &item.path));
         self.journal.delete_subtree(&item.path)?;
+        Ok(())
+    }
+
+    /// Deletes the synced entries in `dir` on the server. Folders holding excluded entries stay
+    /// there and are forgotten here.
+    async fn delete_synced(&self, dir: &str, d: &Discovery, by_path: &HashMap<&str, &Item>, report: &RefCell<Report>) -> Result<(), RoundError> {
+        let mut gone: Option<String> = None;
+        for r in self.journal.subtree(dir)? {
+            if gone.as_ref().is_some_and(|g| under_or_at(&r.path, g)) || (r.is_dir() && d.excluded_remote.iter().any(|x| under_or_at(x, &r.path))) {
+                continue;
+            }
+            let files = if r.is_dir() { self.journal.file_count(&r.path)? as u32 } else { 1 };
+            self.delete_remote(by_path.get(r.path.as_str()).ok_or(RoundError::Changed)?).await?;
+            let mut rc = report.borrow_mut();
+            rc.remote_deletes += 1;
+            rc.remote_deleted_files += files;
+            rc.done.push((Done::DeletedRemote { dir: r.is_dir() }, r.path.clone()));
+            gone = Some(r.path);
+        }
+        self.gone_dirs.borrow_mut().retain(|p, _| !under_or_at(p, dir));
+        self.journal.delete_subtree(dir)?;
+        self.journal.invalidate_dir(path::parent(dir))?;
         Ok(())
     }
 

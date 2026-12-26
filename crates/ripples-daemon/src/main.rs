@@ -2,6 +2,7 @@ mod accounts;
 mod autostart;
 mod config;
 mod dbus;
+mod handover;
 mod log;
 mod login;
 mod notify;
@@ -10,7 +11,6 @@ mod push;
 mod route;
 mod service;
 mod stall;
-mod tray;
 mod watch;
 
 use std::rc::Rc;
@@ -19,11 +19,12 @@ use std::rc::Rc;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("ripples-daemon [--replace] [--debug]");
+        println!("ripples-daemon [--replace | --takeover] [--debug]");
         return;
     }
     let debug = args.iter().any(|a| a == "--debug") || std::env::var_os("RIPPLES_DEBUG").is_some();
     let replace = args.iter().any(|a| a == "--replace");
+    let takeover = args.iter().any(|a| a == "--takeover");
 
     let main_loop = glib::MainLoop::new(None, false);
     let ctx = glib::MainContext::default();
@@ -34,19 +35,19 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let carried = match takeover.then(|| ctx.block_on(handover::take(&bus))) {
+        Some(Err(e)) => {
+            eprintln!("not taking over: {e}");
+            return;
+        }
+        Some(Ok(st)) => Some(st),
+        None => None,
+    };
     let log = Rc::new(log::Log::open(&config::data_dir().join("logs"), debug));
     log.info(concat!("ripples-daemon ", env!("CARGO_PKG_VERSION"), " starting"));
     stall::watch(&log);
 
     let svc = service::Service::new(bus.clone(), log.clone());
-    {
-        let (ml, bus) = (main_loop.clone(), bus.clone());
-        svc.set_quit_handler(move || {
-            let _ = bus.emit_signal(None, dbus::OBJECT_PATH, dbus::INTERFACE, "Quitting", None);
-            let _ = bus.flush_sync(gio::Cancellable::NONE);
-            ml.quit();
-        });
-    }
     let _registration = match dbus::export(&bus, svc.clone(), main_loop.clone()) {
         Ok(r) => r,
         Err(e) => {
@@ -55,8 +56,18 @@ fn main() {
         }
     };
 
+    if let Some(st) = carried {
+        log.info("taking over from another version");
+        svc.adopt(st);
+        // It was quit in the meantime.
+        if !ctx.block_on(handover::has_owner(&bus)) {
+            log.info("nothing left to take over; exiting");
+            return;
+        }
+    }
+
     let mut flags = gio::BusNameOwnerFlags::ALLOW_REPLACEMENT | gio::BusNameOwnerFlags::DO_NOT_QUEUE;
-    if replace {
+    if replace || takeover {
         flags |= gio::BusNameOwnerFlags::REPLACE;
     }
     let started = Rc::new(std::cell::Cell::new(false));

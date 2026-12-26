@@ -135,10 +135,6 @@ pub struct AppConfig {
     pub apply_server_theming: bool,
     #[serde(default)]
     pub cached_server_themes: HashMap<String, ServerTheme>,
-    #[serde(default = "default_true")]
-    pub tray_enabled: bool,
-    #[serde(default)]
-    pub tray_icon_dark: bool,
     #[serde(default = "default_remote_poll_interval_minutes")]
     pub remote_poll_interval_minutes: u32,
     #[serde(default = "default_true")]

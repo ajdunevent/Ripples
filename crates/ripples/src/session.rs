@@ -28,7 +28,7 @@ pub struct Page {
     connection_rows: RefCell<Vec<adw::ActionRow>>,
     sync_button: gtk::Button,
     pause_button: gtk::Button,
-    /// Opens the Not Synced summary when one connection is shown as the status row.
+    /// Opens the "Not synced" summary when one connection is shown as the status row.
     not_synced_button: gtk::Button,
     issues_row: adw::ActionRow,
     issues_icon: gtk::Image,
@@ -60,7 +60,7 @@ fn overall(s: &Status, transfers: &BTreeMap<String, Transfer>) -> (String, Strin
             Some((_, n)) => ("Paused".into(), format!("Metered connection detected: {n}")),
             None => ("Paused".into(), "Metered connection detected".into()),
         },
-        "held" if reason.is_some_and(|r| r.contains("power saver")) => ("Paused".into(), "Power Save Mode is active".into()),
+        "held" if reason.is_some_and(|r| r.contains("power saver")) => ("Paused".into(), "Power save mode is active".into()),
         "offline" | "held" => ("Disconnected".into(), String::new()),
         "syncing" => {
             let busy: Vec<&ConnStatus> = s.connections.iter().filter(|c| c.syncing).collect();
@@ -75,7 +75,7 @@ fn overall(s: &Status, transfers: &BTreeMap<String, Transfer>) -> (String, Strin
 }
 
 fn connections(n: usize) -> String {
-    format!("{n} Connection{}", if n == 1 { "" } else { "s" })
+    format!("{n} connection{}", if n == 1 { "" } else { "s" })
 }
 
 /// Busy connections grouped by what they're doing.
@@ -90,10 +90,10 @@ fn combined_activity(busy: &[&ConnStatus], transfers: &BTreeMap<String, Transfer
         parts.push(format!("{}: {total} transfer{}", connections(moving), if total == 1 { "" } else { "s" }));
     }
     if applying > 0 {
-        parts.push(format!("{}: Applying changes\u{2026}", connections(applying)));
+        parts.push(format!("{}: applying changes\u{2026}", connections(applying)));
     }
     if scanning > 0 {
-        parts.push(format!("{}: Scanning\u{2026}", connections(scanning)));
+        parts.push(format!("{}: scanning\u{2026}", connections(scanning)));
     }
     parts.join("; ")
 }
@@ -130,11 +130,11 @@ impl Page {
         buttons.append(&sync_button);
         buttons.append(&pause_button);
         status_row.add_suffix(&buttons);
-        let issues_row = adw::ActionRow::builder().title("Sync Issues").build();
+        let issues_row = adw::ActionRow::builder().title("Sync issues").build();
         let issues_icon = gtk::Image::new();
         issues_icon.set_tooltip_text(Some("Resolve"));
         issues_row.add_suffix(&issues_icon);
-        let transfers_row = adw::ExpanderRow::builder().title("Active File Transfers").subtitle("None").build();
+        let transfers_row = adw::ExpanderRow::builder().title("Active file transfers").subtitle("None").build();
         let status_group = adw::PreferencesGroup::builder().title("Status").build();
         status_group.add(&status_row);
         status_group.add(&status_expander);
@@ -166,7 +166,7 @@ impl Page {
         };
         adj.connect_changed(pin);
         adj.connect_value_changed(pin);
-        let open_log = adw::ActionRow::builder().title("View Full Log").activatable(true).build();
+        let open_log = adw::ActionRow::builder().title("View full log").activatable(true).build();
         open_log.add_suffix(&gtk::Image::from_icon_name("adw-external-link-symbolic"));
         // A list box gives its rows no extra height, so the log lives in a card that does.
         let open_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
@@ -385,7 +385,7 @@ impl Page {
 }
 
 fn not_synced_button() -> gtk::Button {
-    gtk::Button::builder().icon_name("help-about-symbolic").valign(gtk::Align::Center).css_classes(["flat"]).tooltip_text("Not Synced").visible(false).build()
+    gtk::Button::builder().icon_name("help-about-symbolic").valign(gtk::Align::Center).css_classes(["flat"]).tooltip_text("Not synced").visible(false).build()
 }
 
 fn has_not_synced(c: &ConnStatus) -> bool {
@@ -418,8 +418,8 @@ fn show_not_synced(ui: &Ui, conn: &str) {
         page.add(&g);
     }
     let tv = adw::ToolbarView::builder().content(&page).build();
-    tv.add_top_bar(&adw::HeaderBar::builder().title_widget(&adw::WindowTitle::new("Not Synced", &c.name)).build());
-    let dialog = adw::Dialog::builder().title("Not Synced").content_width(420).content_height(520).child(&tv).build();
+    tv.add_top_bar(&adw::HeaderBar::builder().title_widget(&adw::WindowTitle::new("Not synced", &c.name)).build());
+    let dialog = adw::Dialog::builder().title("Not synced").content_width(420).content_height(520).child(&tv).build();
     dialog.present(Some(&ui.window));
 }
 
@@ -436,7 +436,6 @@ pub fn about(parent: &impl IsA<gtk::Widget>) {
         .content_height(480)
         .build();
     about.add_link("Donate", "https://dunevent.net/donate");
-    about.add_credit_section(Some("Credits"), &["Tray status icons from the MoreWaita icon theme, licensed under GPLv3 https://github.com/somepaulo/MoreWaita"]);
     about.add_acknowledgement_section(None, &["Several design decisions were informed by studying the Nextcloud desktop client's own open-source implementation."]);
     about.present(Some(parent));
 }

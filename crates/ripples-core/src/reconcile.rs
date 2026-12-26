@@ -14,8 +14,12 @@ pub enum Decision {
     MkdirRemote,
     MkdirLocal,
     DeleteRemote,
+    /// Deletes what this device synced in a server folder and leaves its excluded entries.
+    DeleteSynced,
     DeleteLocal,
     Forget,
+    /// A folder deleted on the server that has to outlast the deletes inside it.
+    KeepForNow,
     /// One-way connection: the surviving side changed after the other side deleted it.
     /// The row is dropped and the file left in place, untracked.
     Untrack,
@@ -90,6 +94,7 @@ pub fn decide(base: Option<&Row>, local: Option<&LocalState>, remote: Option<&Re
                 (true, true, DownloadOnly) => Download,
             }
         }
+        (None, Some(r)) if dir != DownloadOnly && r.unedited_since(&b.remote) => DeleteRemote,
         (None, Some(r)) => match dir {
             Both if rc => if r.is_dir { MkdirLocal } else { Download },
             Both | UploadOnly if !rc => DeleteRemote,
@@ -141,11 +146,20 @@ fn under(path: &str, dir: &str) -> bool {
 }
 
 /// Directory deletes stand only if every descendant is also deleted (or forgotten) and the
-/// directory holds no excluded entries on the side being deleted; otherwise the directory is
+/// directory holds no excluded entries on this device; otherwise the directory is
 /// restored, or untracked when restoring would write to a one-way connection's source side.
-/// Standing directory deletes absorb their descendants' actions.
+/// Standing directory deletes absorb their descendants' actions. A folder with nothing but
+/// excluded entries stays on the side it is on without being created on the other.
 pub fn rollup(plan: Vec<Planned>, keeps_remote: &HashSet<String>, keeps_local: &HashSet<String>, dir: Direction) -> Vec<Planned> {
     let mut map: BTreeMap<String, Planned> = plan.into_iter().map(|p| (p.path.clone(), p)).collect();
+    let mut unseen: HashSet<String> = HashSet::new();
+    for d in map.values().rev().filter(|p| p.is_dir && p.decision == Decision::MkdirLocal).map(|p| &p.path) {
+        let mut inside = map.range(format!("{d}/")..format!("{d}0")).map(|(_, p)| &p.path).peekable();
+        if (keeps_remote.contains(d) || inside.peek().is_some()) && inside.all(|p| unseen.contains(p)) {
+            unseen.insert(d.clone());
+        }
+    }
+    map.retain(|p, _| !unseen.contains(p));
     let mut dirs: Vec<String> = map.values().filter(|p| p.is_dir && p.decision.is_delete()).map(|p| p.path.clone()).collect();
     dirs.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
     for d in dirs {
@@ -154,7 +168,7 @@ pub fn rollup(plan: Vec<Planned>, keeps_remote: &HashSet<String>, keeps_local: &
         let lo = format!("{d}/");
         let hi = format!("{d}0");
         let ok = map.range(lo.clone()..hi.clone()).all(|(_, p)| p.decision == me.decision || p.decision == Decision::Forget)
-            && !(if remote_side { keeps_remote } else { keeps_local }).contains(&d);
+            && (remote_side || !keeps_local.contains(&d));
         if ok {
             let doomed: Vec<String> = map.range(lo..hi).map(|(k, _)| k.clone()).collect();
             for k in doomed {
@@ -166,6 +180,20 @@ pub fn rollup(plan: Vec<Planned>, keeps_remote: &HashSet<String>, keeps_local: &
                 (true, _) => Decision::MkdirLocal,
                 (false, _) => Decision::MkdirRemote,
             };
+        }
+    }
+    let mut dirs: Vec<String> = map.values().filter(|p| p.is_dir && p.decision == Decision::MkdirRemote).map(|p| p.path.clone()).collect();
+    dirs.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+    let mut stay: HashSet<String> = HashSet::new();
+    for d in dirs {
+        let inside: Vec<&Planned> = map.range(format!("{d}/")..format!("{d}0")).map(|(_, p)| p).collect();
+        let only_excluded = (keeps_local.contains(&d) || inside.iter().any(|p| stay.contains(&p.path)))
+            && inside.iter().all(|p| stay.contains(&p.path) || matches!(p.decision, Decision::DeleteLocal | Decision::Forget));
+        if only_excluded {
+            // Forgetting the folder would drop the rows its deletes still need.
+            let deletes_left = inside.iter().any(|p| matches!(p.decision, Decision::DeleteLocal | Decision::KeepForNow));
+            map.get_mut(&d).unwrap().decision = if deletes_left { Decision::KeepForNow } else { Decision::Forget };
+            stay.insert(d);
         }
     }
     map.into_values().collect()
@@ -282,7 +310,7 @@ mod tests {
         assert_eq!(decide(Some(&b), Some(&new_l), Some(&new_r), DownloadOnly), Download);
         let mut moved_inode = same_l.clone();
         moved_inode.inode = 8;
-        assert_eq!(decide(Some(&b), Some(&moved_inode), Some(&same_r), Both), im("e1"));
+        assert_eq!(decide(Some(&b), Some(&moved_inode), Some(&same_r), Both), Noop);
     }
 
     #[test]
@@ -329,14 +357,11 @@ mod tests {
             p("b/changed", false, Download),
             p("c", true, DeleteLocal),
             p("c/x", false, DeleteLocal),
-            p("e", true, DeleteRemote),
-            p("e/x", false, DeleteRemote),
             p("f", true, DeleteRemote),
             p("f/kept", false, Untrack),
             p("ab", false, Download),
         ];
-        let keeps_remote: HashSet<String> = ["e".to_string()].into();
-        let out = rollup(plan, &keeps_remote, &HashSet::new(), Both);
+        let out = rollup(plan, &HashSet::new(), &HashSet::new(), Both);
         assert_eq!(out, vec![
             p("a", true, DeleteRemote),
             p("ab", false, Download),
@@ -344,11 +369,40 @@ mod tests {
             p("b/changed", false, Download),
             p("b/x", false, DeleteRemote),
             p("c", true, DeleteLocal),
-            p("e", true, MkdirLocal),
-            p("e/x", false, DeleteRemote),
             p("f", true, MkdirLocal),
             p("f/kept", false, Untrack),
         ]);
+    }
+
+    #[test]
+    fn deleting_beats_an_unedited_reupload() {
+        let mut b = base_file();
+        b.remote.mtime = Some(5);
+        let again = RemoteState { etag: Some("e2".into()), ..b.remote.clone() };
+        assert_eq!(decide(Some(&b), None, Some(&again), Both), DeleteRemote);
+        assert_eq!(decide(Some(&b), None, Some(&RemoteState { mtime: Some(6), ..again.clone() }), Both), Download);
+        assert_eq!(decide(Some(&b), None, Some(&RemoteState { size: 11, ..again.clone() }), Both), Download);
+        assert_eq!(decide(Some(&b), None, Some(&again), DownloadOnly), Download);
+    }
+
+    #[test]
+    fn folders_with_only_excluded_entries_stay_remote() {
+        let keeps: HashSet<String> = ["a/s".to_string(), "b".to_string()].into();
+        let plan = vec![p("a", true, MkdirLocal), p("a/s", true, MkdirLocal), p("b", true, MkdirLocal), p("b/x", false, Download), p("empty", true, MkdirLocal)];
+        assert_eq!(rollup(plan, &keeps, &HashSet::new(), Both), vec![p("b", true, MkdirLocal), p("b/x", false, Download), p("empty", true, MkdirLocal)]);
+        let out = rollup(vec![p("d", true, DeleteRemote), p("d/s", true, MkdirLocal), p("d/x", false, DeleteRemote)], &["d/s".to_string()].into(), &HashSet::new(), Both);
+        assert_eq!(out, vec![p("d", true, DeleteRemote)]);
+    }
+
+    #[test]
+    fn excluded_leftovers_stay_local() {
+        let keeps: HashSet<String> = ["a/s".to_string(), "n".to_string()].into();
+        let out = rollup(vec![p("a", true, DeleteLocal), p("a/x", false, DeleteLocal), p("a/s", true, DeleteLocal)], &HashSet::new(), &keeps, Both);
+        assert_eq!(out, vec![p("a", true, KeepForNow), p("a/s", true, Forget), p("a/x", false, DeleteLocal)]);
+        let out = rollup(vec![p("a", true, DeleteLocal), p("a/s", true, DeleteLocal), p("n", true, MkdirRemote)], &HashSet::new(), &keeps, Both);
+        assert_eq!(out, vec![p("a", true, Forget), p("a/s", true, Forget), p("n", true, Forget)]);
+        let out = rollup(vec![p("a", true, DeleteLocal), p("a/s", true, DeleteLocal), p("a/s/new", false, inm())], &HashSet::new(), &keeps, Both);
+        assert_eq!(out, vec![p("a", true, MkdirRemote), p("a/s", true, MkdirRemote), p("a/s/new", false, inm())]);
     }
 
     #[test]

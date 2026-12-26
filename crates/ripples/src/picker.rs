@@ -1,4 +1,4 @@
-//! One folder browser for both sides, and the merged tree for Choose What to Sync.
+//! One folder browser for both sides, and the merged tree for choosing what to sync.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -62,7 +62,7 @@ pub fn choose(ui: &Rc<Ui>, parent: &impl IsA<gtk::Widget>, root: Location, root_
         .hexpand(true)
         .build();
     let up = gtk::Button::builder().icon_name("go-up-symbolic").valign(gtk::Align::Start).build();
-    let new_folder = gtk::Button::builder().icon_name("folder-new-symbolic").valign(gtk::Align::Start).tooltip_text("New Folder").build();
+    let new_folder = gtk::Button::builder().icon_name("folder-new-symbolic").valign(gtk::Align::Start).tooltip_text("New folder").build();
     let spinner = gtk::Spinner::builder().visible(false).valign(gtk::Align::Start).build();
     let header_row = gtk::Box::builder().spacing(6).build();
     header_row.append(&up);
@@ -85,7 +85,7 @@ pub fn choose(ui: &Rc<Ui>, parent: &impl IsA<gtk::Widget>, root: Location, root_
     outer.append(&buttons);
     let tv = adw::ToolbarView::builder().content(&outer).build();
     tv.add_top_bar(&adw::HeaderBar::builder().show_start_title_buttons(false).show_end_title_buttons(false).build());
-    let dialog = adw::Dialog::builder().title("Choose Folder").content_width(420).content_height(560).child(&tv).build();
+    let dialog = adw::Dialog::builder().title("Choose folder").content_width(420).content_height(560).child(&tv).build();
 
     struct State {
         ui: Rc<Ui>,
@@ -172,7 +172,7 @@ pub fn choose(ui: &Rc<Ui>, parent: &impl IsA<gtk::Widget>, root: Location, root_
         let (st, dialog) = (st.clone(), dialog.clone());
         new_folder.connect_clicked(move |_| {
             let entry = gtk::Entry::builder().placeholder_text("Folder name").activates_default(true).build();
-            let d = adw::AlertDialog::builder().heading("New Folder").extra_child(&entry).build();
+            let d = adw::AlertDialog::builder().heading("New folder").extra_child(&entry).build();
             d.add_response("cancel", "Cancel");
             d.add_response("create", "Create");
             d.set_response_appearance("create", adw::ResponseAppearance::Suggested);
@@ -193,7 +193,7 @@ pub fn choose(ui: &Rc<Ui>, parent: &impl IsA<gtk::Widget>, root: Location, root_
                 };
                 match r {
                     Ok(()) => refresh(st.clone()),
-                    Err(e) => util::error(&dialog, "Couldn't Create Folder", &e),
+                    Err(e) => util::error(&dialog, "Couldn't create folder", &e),
                 }
             });
         });

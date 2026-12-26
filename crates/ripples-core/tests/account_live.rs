@@ -1,4 +1,4 @@
-//! Skipped unless RIPPLES_NC_SERVER, RIPPLES_DAV_USER and RIPPLES_DAV_PASS are set.
+//! Skipped unless RIPPLES_NC_SERVER, RIPPLES_DAV_USER, and RIPPLES_DAV_PASS are set.
 
 #[test]
 fn probe() {

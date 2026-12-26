@@ -162,7 +162,7 @@ pub async fn store_keyring_password(account_id: &str, password: &str) -> Result<
     let keyring = oo7::Keyring::new().await.map_err(|e| e.to_string())?;
     let attrs = [("service", KEYRING_SERVICE), ("account_id", account_id)];
     keyring
-        .create_item("Ripples Nextcloud App Password", &attrs, Zeroizing::new(password.as_bytes().to_vec()), true)
+        .create_item("Ripples Nextcloud app password", &attrs, Zeroizing::new(password.as_bytes().to_vec()), true)
         .await
         .map_err(|e| e.to_string())
 }

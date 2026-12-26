@@ -10,7 +10,7 @@ use crate::model::LocalState;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalEntry {
     Item(LocalState),
-    /// Symlinks, sockets, devices and the like.
+    /// Symlinks, sockets, devices, and the like.
     Unsupported,
 }
 

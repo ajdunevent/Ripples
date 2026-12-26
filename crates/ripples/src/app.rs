@@ -23,6 +23,7 @@ pub struct Ui {
     /// Set once the daemon answered after `start`.
     ready: std::cell::Cell<bool>,
     quitting: std::cell::Cell<bool>,
+    checked_version: std::cell::Cell<bool>,
     me: Weak<Ui>,
 }
 
@@ -53,13 +54,7 @@ pub fn startup(app: &adw::Application) {
     let issues = gio::SimpleAction::new("show-issues", None);
     let a = app.clone();
     issues.connect_activate(move |_, _| present(&a, true));
-    let hide = gio::SimpleAction::new("hide", None);
-    hide.connect_activate(|_, _| {
-        if let Some(ui) = current() {
-            ui.window.close();
-        }
-    });
-    for action in [&about, &quit, &open, &issues, &hide] {
+    for action in [&about, &quit, &open, &issues] {
         app.add_action(action);
     }
     app.set_accels_for_action("window.close", &["<Control>w"]);
@@ -109,9 +104,8 @@ impl Ui {
             let header = adw::HeaderBar::builder().title_widget(&switcher).build();
             let menu = gio::Menu::new();
             menu.append(Some("About Ripples"), Some("app.about"));
-            // The tray is optional, so its Quit can't be the only way to stop syncing.
             menu.append(Some("Quit"), Some("app.quit"));
-            header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Main Menu").primary(true).build());
+            header.pack_end(&gtk::MenuButton::builder().icon_name("open-menu-symbolic").menu_model(&menu).tooltip_text("Main menu").primary(true).build());
 
             let banner = adw::Banner::new("");
             let toasts = adw::ToastOverlay::new();
@@ -145,6 +139,7 @@ impl Ui {
                 theme: crate::theme::Theme::new(),
                 ready: Default::default(),
                 quitting: Default::default(),
+                checked_version: Default::default(),
                 me: me.clone(),
             }
         })
@@ -198,6 +193,9 @@ impl Ui {
             match result {
                 Ok(s) => {
                     ui.ready.set(true);
+                    if !ui.checked_version.replace(true) {
+                        ui.daemon.replace_older(&s);
+                    }
                     ui.banner.set_revealed(false);
                     ui.reload_config().await;
                     ui.set_status(s);
@@ -285,7 +283,7 @@ impl Ui {
         let ui = self.me();
         spawn(async move {
             if let Err(e) = ui.daemon.set_config(&c).await {
-                crate::util::error(&ui.window, "Couldn't Save Settings", &e);
+                crate::util::error(&ui.window, "Couldn't save settings", &e);
                 ui.reload_config().await;
             } else {
                 ui.connections.refresh(&ui);

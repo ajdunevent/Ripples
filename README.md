@@ -19,12 +19,12 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 
 ## Features
 
-### Account Options
+### Account options
 
 - Direct login via Nextcloud's Login Flow v2
 - Alternatively, select account from GNOME Online Accounts (including limited, experimental support for ownCloud and generic WebDAV servers)
 
-### Sync Connections
+### Sync connections
 
 - Configure multiple local-folder to remote-folder pairs per account
 - Connections can be bidirectional, upload only, or download only
@@ -48,7 +48,7 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 
 ### Conflicts
 
-- Resolution options: Keep Local, Keep Remote, Keep Both (rename local), Keep Both (rename remote)
+- Resolution options: Keep local, keep remote, rename local, and rename remote
 - Resolution dialog shows live local and remote details
 - Conflicting items are re-checked every round, so further changes on either side are noticed
 
@@ -67,13 +67,8 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 
 ### Desktop integration
 
-- Optional System tray icon (SNI)
 - Optional launch at login, starting only the background service
 - Syncs in the background, with or without the window, until quit from the menu
-
-<p>
-  <img src="docs/screenshots/tray.png" alt="System tray icon showing menu">
-</p>
 
 ## Installing
 
@@ -88,31 +83,17 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 - Only one active account is allowed at a time
 - POSIX permissions other than the executable bit are not synced
 - Excluded-folder rules are exact paths and do not follow a rename
-- Sync Connections cannot nest or overlap
+- Sync connections cannot nest or overlap
 - Symlinks are ignored
 
 ## Feedback and support
 
 Bugs and ideas are welcome in the [issue tracker](https://dev.dunevent.net/aj/Ripples/issues). If you would like to support the work, [donations](https://dunevent.net/donate) are appreciated.
 
-## AI Disclaimer
+## AI disclaimer
 
 This project has relied extensively on AI-assisted development, primarily Anthropic's Claude (various models), under human direction and manual testing.
 
-### Contribution Profile
-
-```
-Phase                    Human █                  ░ AI
-───────────────────────────────────────────────────────
-Requirements & Scope      100% ████████████████████  0%
-Architecture & Design      75% ███████████████░░░░░ 25%
-Implementation              5% █░░░░░░░░░░░░░░░░░░░ 95%
-Testing                    90% ██████████████████░░ 10%
-Documentation              35% ███████░░░░░░░░░░░░░ 65%
-```
-***Humorous aside:***  
-These were not the original approximations but Claude expressed that some were "**generous** to the human side," adding "*and I can back that up from the repository.*"  Girl came with RECEIPTS, lol.
-
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE). The bundled tray icons are from the [MoreWaita](https://github.com/somepaulo/MoreWaita) icon theme (GPL-3.0). The bundled interface icons are from the [Adwaita](https://gitlab.gnome.org/GNOME/adwaita-icon-theme) icon theme (LGPL-3.0 or CC BY-SA 3.0) and the [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit) (CC0); see [assets/icons/ui/COPYING](assets/icons/ui/COPYING).
+GPL-3.0-or-later. See [LICENSE](LICENSE). The bundled interface icons are from the [Adwaita](https://gitlab.gnome.org/GNOME/adwaita-icon-theme) icon theme (LGPL-3.0 or CC BY-SA 3.0) and the [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit) (CC0); see [assets/icons/ui/COPYING](assets/icons/ui/COPYING).

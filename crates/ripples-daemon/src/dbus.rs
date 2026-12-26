@@ -28,6 +28,18 @@ const XML: &str = r#"
       <arg type="as" name="restore" direction="in"/>
       <arg type="s" name="outcome" direction="out"/>
     </method>
+    <method name="DecideDeletesKeeping">
+      <arg type="s" name="connection" direction="in"/>
+      <arg type="as" name="delete" direction="in"/>
+      <arg type="as" name="restore" direction="in"/>
+      <arg type="as" name="delete_synced" direction="in"/>
+      <arg type="s" name="outcome" direction="out"/>
+    </method>
+    <method name="GetExcludedUnder">
+      <arg type="s" name="connection" direction="in"/>
+      <arg type="s" name="path" direction="in"/>
+      <arg type="as" name="paths" direction="out"/>
+    </method>
     <method name="GetSyncedChildren">
       <arg type="s" name="connection" direction="in"/>
       <arg type="s" name="path" direction="in"/>
@@ -88,6 +100,7 @@ const XML: &str = r#"
       <arg type="as" name="log" direction="out"/>
     </method>
     <method name="Reload"/>
+    <method name="HandOver"><arg type="s" name="state" direction="out"/></method>
     <method name="Quit"/>
     <signal name="StatusChanged"><arg type="s" name="status_json"/></signal>
     <signal name="Progress">
@@ -160,6 +173,10 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
     conn.register_object(OBJECT_PATH, &iface)
         .method_call(move |conn, _sender, _path, _iface, method, params, inv| {
             let svc = svc.clone();
+            if svc.frozen() && !method.starts_with("Get") && !matches!(method, "HandOver" | "Quit") {
+                return fail(inv, "Ripples is restarting");
+            }
+            let busy = svc.busy();
             match method {
                 "GetStatus" => inv.return_value(Some(&json(&svc.status()))),
                 "SyncNow" => {
@@ -175,20 +192,30 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "Resolve" => {
                     let Some((conn_id, path, how)) = params.get::<(String, String, String)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.choose(&conn_id, vec![path.clone()], svc.clone().resolve(&conn_id, &path, &how)).await {
                             Ok(o) => inv.return_value(Some(&(o,).to_variant())),
                             Err(e) => fail(inv, e),
                         }
                     });
                 }
-                "DecideDeletes" => {
-                    let Some((conn_id, approve, restore)) = params.get::<(String, Vec<String>, Vec<String>)>() else { return fail(inv, "bad arguments") };
+                "DecideDeletes" | "DecideDeletesKeeping" => {
+                    let args = params.get::<(String, Vec<String>, Vec<String>, Vec<String>)>().or_else(|| params.get::<(String, Vec<String>, Vec<String>)>().map(|(c, d, r)| (c, d, r, Vec::new())));
+                    let Some((conn_id, approve, restore, keep)) = args else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
-                        match svc.choose(&conn_id, approve.iter().chain(&restore).cloned().collect(), svc.decide_deletes(&conn_id, approve.clone(), restore.clone())).await {
+                        let _busy = busy;
+                        match svc.choose(&conn_id, approve.iter().chain(&restore).chain(&keep).cloned().collect(), svc.decide_deletes(&conn_id, approve.clone(), restore.clone(), keep.clone())).await {
                             Ok(o) => inv.return_value(Some(&(o,).to_variant())),
                             Err(e) => fail(inv, e),
                         }
                     });
+                }
+                "GetExcludedUnder" => {
+                    let Some((conn_id, path)) = params.get::<(String, String)>() else { return fail(inv, "bad arguments") };
+                    match svc.excluded_under(&conn_id, &path) {
+                        Ok(v) => inv.return_value(Some(&(v,).to_variant())),
+                        Err(e) => fail(inv, e),
+                    }
                 }
                 "GetSyncedChildren" => {
                     let Some((conn_id, path)) = params.get::<(String, String)>() else { return fail(inv, "bad arguments") };
@@ -200,6 +227,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "GetConflictSides" => {
                     let Some((conn_id, path)) = params.get::<(String, String)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.conflict_sides(&conn_id, &path).await {
                             Ok(v) => inv.return_value(Some(&json(&v))),
                             Err(e) => fail(inv, e),
@@ -209,6 +237,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "RenameLocal" => {
                     let Some((conn_id, path, name)) = params.get::<(String, String, String)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.choose(&conn_id, vec![path.clone()], svc.rename_local(&conn_id, &path, &name)).await {
                             Ok(o) => inv.return_value(Some(&(o,).to_variant())),
                             Err(e) => fail(inv, e),
@@ -218,6 +247,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "IgnoreLocal" => {
                     let Some((conn_id, path)) = params.get::<(String, String)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.choose(&conn_id, vec![path.clone()], svc.ignore_local(&conn_id, &path)).await {
                             Ok(o) => inv.return_value(Some(&(o,).to_variant())),
                             Err(e) => fail(inv, e),
@@ -227,6 +257,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "AwaitChoice" => {
                     let Some((conn_id, path)) = params.get::<(String, String)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.await_choice(&conn_id, &path).await {
                             Ok(o) => inv.return_value(Some(&(o,).to_variant())),
                             Err(e) => fail(inv, e),
@@ -236,6 +267,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "Retry" => {
                     let Some((conn_id, path)) = params.get::<(String, String)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.choose(&conn_id, vec![path.clone()], svc.retry(&conn_id, &path)).await {
                             Ok(o) => inv.return_value(Some(&(o,).to_variant())),
                             Err(e) => fail(inv, e),
@@ -244,6 +276,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 }
                 "ListAccounts" => {
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         inv.return_value(Some(&json(&svc.list_accounts().await)));
                     });
                 }
@@ -257,6 +290,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "RemoveAccount" => {
                     let Some((id,)) = params.get::<(String,)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.remove_account(&id).await {
                             Ok(()) => inv.return_value(None),
                             Err(e) => fail(inv, e),
@@ -266,6 +300,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "ListRemoteFolders" => {
                     let Some((path,)) = params.get::<(String,)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.list_remote_folders(&path).await {
                             Ok(names) => inv.return_value(Some(&(names,).to_variant())),
                             Err(e) => fail(inv, e),
@@ -275,6 +310,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "CreateRemoteFolder" => {
                     let Some((path,)) = params.get::<(String,)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.create_remote_folder(&path).await {
                             Ok(()) => inv.return_value(None),
                             Err(e) => fail(inv, e),
@@ -301,6 +337,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                     let Some((server, login, pass)) = params.get::<(String, String, String)>() else { return fail(inv, "bad arguments") };
                     let pass = zeroize::Zeroizing::new(pass);
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.add_direct_account(&server, &login, &pass).await {
                             Ok(id) => inv.return_value(Some(&(id,).to_variant())),
                             Err(e) => fail(inv, e),
@@ -310,6 +347,7 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                 "StartLogin" => {
                     let Some((server, open)) = params.get::<(String, bool)>() else { return fail(inv, "bad arguments") };
                     glib::spawn_future_local(async move {
+                        let _busy = busy;
                         match svc.start_login(&server, open).await {
                             Ok(url) => inv.return_value(Some(&(url,).to_variant())),
                             Err(e) => fail(inv, e),
@@ -328,7 +366,16 @@ pub fn export(conn: &gio::DBusConnection, svc: Rc<Service>, main_loop: glib::Mai
                     svc.reload();
                     inv.return_value(None);
                 }
+                "HandOver" => {
+                    glib::spawn_future_local(async move {
+                        match svc.hand_over().await {
+                            Ok(st) => inv.return_value(Some(&(st,).to_variant())),
+                            Err(e) => fail(inv, e),
+                        }
+                    });
+                }
                 "Quit" => {
+                    svc.freeze();
                     inv.return_value(None);
                     let _ = conn.emit_signal(None, OBJECT_PATH, INTERFACE, "Quitting", None);
                     let _ = conn.flush_sync(gio::Cancellable::NONE);

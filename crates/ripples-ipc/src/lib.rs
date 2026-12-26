@@ -9,6 +9,22 @@ pub const BUS_NAME: &str = "net.dunevent.Ripples.Daemon";
 pub const OBJECT_PATH: &str = "/net/dunevent/Ripples/Daemon";
 pub const INTERFACE: &str = "net.dunevent.Ripples.Daemon1";
 
+/// Written by Flatpak into the files of a version it has replaced.
+pub const REPLACED_MARKER: &str = "/app/.updated";
+
+/// Whether version `a` comes before `b`. An empty one, as services before 0.3.0 report, is oldest.
+pub fn older(a: &str, b: &str) -> bool {
+    let parts = |v: &str| v.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    parts(a) < parts(b)
+}
+
+/// The commit of the Flatpak this process runs in.
+pub fn flatpak_commit() -> Option<String> {
+    let info = glib::KeyFile::new();
+    info.load_from_file("/.flatpak-info", glib::KeyFileFlags::NONE).ok()?;
+    info.string("Instance", "app-commit").ok().map(|s| s.to_string())
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnStatus {
     pub id: String,
@@ -52,7 +68,7 @@ pub struct HeldGroup {
     pub members: Vec<HeldDelete>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HeldDelete {
     pub path: String,
     pub is_dir: bool,
@@ -60,10 +76,21 @@ pub struct HeldDelete {
     pub deleted_on: String,
     /// Synced files at or under `path`.
     pub files: u64,
+    /// Some of the server entries this device excludes that would be deleted along with it, and how
+    /// many there are.
+    #[serde(default)]
+    pub excluded: Vec<String>,
+    #[serde(default)]
+    pub excluded_total: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Status {
+    /// The daemon's own version and Flatpak commit; empty before 0.3.0.
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub commit: Option<String>,
     /// idle, syncing, paused, held, offline, no-account, error
     pub state: String,
     pub active_account_id: Option<String>,
@@ -129,4 +156,15 @@ pub struct SideInfo {
 pub struct ConflictSides {
     pub local: SideInfo,
     pub remote: SideInfo,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::older;
+
+    #[test]
+    fn version_order() {
+        assert!(older("0.1.9", "0.1.10") && older("", "0.2.4") && older("0.2.4", "0.3.0"));
+        assert!(!older("0.1.10", "0.1.9") && !older("0.2.4", "0.2.4") && !older("1.0.0", "0.9.9"));
+    }
 }

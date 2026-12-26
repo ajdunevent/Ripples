@@ -63,7 +63,7 @@ fn arrow(d: SyncDirection) -> char {
 impl Page {
     pub fn new(ui: Weak<Ui>) -> Self {
         let account_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
-        let version = adw::ActionRow::builder().title("Server Version").subtitle_selectable(true).build();
+        let version = adw::ActionRow::builder().title("Server version").subtitle_selectable(true).build();
         version.add_css_class("property");
         let (push, theming) = (Capability::new("notify_push"), Capability::new("Theming"));
         let capabilities = adw::ExpanderRow::builder().title("Details").expanded(false).build();
@@ -73,7 +73,7 @@ impl Page {
         let account_group = adw::PreferencesGroup::builder().title("Account").build();
         account_group.add(&account_list);
         let connections_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
-        let connections_group = adw::PreferencesGroup::builder().title("Sync Connections").build();
+        let connections_group = adw::PreferencesGroup::builder().title("Sync connections").build();
         connections_group.add(&connections_list);
         let widget = adw::PreferencesPage::new();
         widget.add(&account_group);
@@ -116,7 +116,7 @@ impl Page {
                     _ => "",
                 };
                 let row = adw::ActionRow::builder().title(title.as_str()).use_markup(false).subtitle(sub).build();
-                let disconnect = gtk::Button::builder().icon_name("user-trash-symbolic").valign(gtk::Align::Center).css_classes(["flat"]).tooltip_text("Disconnect Account").build();
+                let disconnect = gtk::Button::builder().icon_name("user-trash-symbolic").valign(gtk::Align::Center).css_classes(["flat"]).tooltip_text("Disconnect account").build();
                 let (w, id, is_direct) = (self.ui.clone(), id.clone(), direct.is_some());
                 disconnect.connect_clicked(move |b| {
                     let Some(ui) = w.upgrade() else { return };
@@ -137,7 +137,7 @@ impl Page {
                         }
                         let r = ui.daemon.remove_account(&id).await;
                         if let Err(e) = r {
-                            util::error(&ui.window, "Couldn't Disconnect", &e);
+                            util::error(&ui.window, "Couldn't disconnect", &e);
                         }
                     });
                 });
@@ -145,7 +145,7 @@ impl Page {
                 self.account_list.append(&row);
             }
             None => {
-                let row = adw::ActionRow::builder().title("Add Account").activatable(true).build();
+                let row = adw::ActionRow::builder().title("Add account").activatable(true).build();
                 row.add_suffix(&gtk::Image::from_icon_name("list-add-symbolic"));
                 let w = self.ui.clone();
                 row.connect_activated(move |_| {
@@ -173,7 +173,7 @@ impl Page {
             let switch = gtk::Switch::builder().active(c.enabled).valign(gtk::Align::Center).build();
             row.add_prefix(&switch);
             let edit = gtk::Button::builder().icon_name("document-edit-symbolic").valign(gtk::Align::Center).css_classes(["flat"]).tooltip_text("Edit excluded folders").build();
-            let remove = gtk::Button::builder().icon_name("user-trash-symbolic").valign(gtk::Align::Center).css_classes(["flat"]).tooltip_text("Remove this Sync Connection").build();
+            let remove = gtk::Button::builder().icon_name("user-trash-symbolic").valign(gtk::Align::Center).css_classes(["flat"]).tooltip_text("Remove this sync connection").build();
             row.add_suffix(&edit);
             row.add_suffix(&remove);
             let (id, w) = (c.id.clone(), self.ui.clone());
@@ -199,7 +199,7 @@ impl Page {
                 spawn(async move {
                     let d = adw::AlertDialog::new(
                         Some(&format!("Remove \u{201c}{name}\u{201d}?")),
-                        Some("This will remove the Sync Connection and its settings from Ripples. The contents will no longer be synced."),
+                        Some("This will remove the sync connection and its settings from Ripples. The contents will no longer be synced."),
                     );
                     d.add_response("cancel", "Cancel");
                     d.add_response("remove", "Remove");
@@ -245,11 +245,11 @@ pub fn login_finished(ui: &Rc<Ui>, r: Result<String, String>) {
 }
 
 fn show_dialog(ui: &Rc<Ui>) {
-    let server = adw::EntryRow::builder().title("Server Address").input_purpose(gtk::InputPurpose::Url).build();
+    let server = adw::EntryRow::builder().title("Server address").input_purpose(gtk::InputPurpose::Url).build();
     let server_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
     server_list.append(&server);
     let error = gtk::Label::builder().css_classes(["error"]).wrap(true).xalign(0.0).visible(false).build();
-    let login = gtk::Button::builder().label("Log In").css_classes(["suggested-action"]).halign(gtk::Align::End).sensitive(false).build();
+    let login = gtk::Button::builder().label("Log in").css_classes(["suggested-action"]).halign(gtk::Align::End).sensitive(false).build();
     let input = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
     input.append(&server_list);
     input.append(&login);
@@ -257,16 +257,16 @@ fn show_dialog(ui: &Rc<Ui>) {
     let waiting = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
     waiting.append(&gtk::Spinner::builder().spinning(true).halign(gtk::Align::Center).build());
     waiting.append(&gtk::Label::builder().label("Continue in your browser to finish logging in.").wrap(true).build());
-    let again = gtk::Button::builder().label("Open Browser Again").halign(gtk::Align::Center).build();
+    let again = gtk::Button::builder().label("Open browser again").halign(gtk::Align::Center).build();
     waiting.append(&again);
     let login_stack = gtk::Stack::builder().vhomogeneous(false).build();
     login_stack.add_named(&input, Some("input"));
     login_stack.add_named(&waiting, Some("waiting"));
-    let nextcloud = adw::PreferencesGroup::builder().title("Nextcloud Account").description("Log in directly with your server.").build();
+    let nextcloud = adw::PreferencesGroup::builder().title("Nextcloud account").description("Log in directly with your server.").build();
     nextcloud.add(&login_stack);
-    let alternative = adw::ActionRow::builder().title("Alternative Method").activatable(true).build();
+    let alternative = adw::ActionRow::builder().title("Alternative method").activatable(true).build();
     alternative.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-    let app_password = adw::ActionRow::builder().title("App Password").subtitle("Log in with an app password created on the server").activatable(true).build();
+    let app_password = adw::ActionRow::builder().title("App password").subtitle("Log in with an app password created on the server").activatable(true).build();
     app_password.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
     let alternative_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
     alternative_list.append(&alternative);
@@ -283,14 +283,14 @@ fn show_dialog(ui: &Rc<Ui>) {
     goa_page.append(&goa_group);
     goa_page.append(&manage);
 
-    let ap_server = adw::EntryRow::builder().title("Server Address").input_purpose(gtk::InputPurpose::Url).build();
-    let ap_login = adw::EntryRow::builder().title("Login Name").build();
-    let ap_password = adw::PasswordEntryRow::builder().title("App Password").build();
+    let ap_server = adw::EntryRow::builder().title("Server address").input_purpose(gtk::InputPurpose::Url).build();
+    let ap_login = adw::EntryRow::builder().title("Login name").build();
+    let ap_password = adw::PasswordEntryRow::builder().title("App password").build();
     let ap_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
     ap_list.append(&ap_server);
     ap_list.append(&ap_login);
     ap_list.append(&ap_password);
-    let ap_group = adw::PreferencesGroup::builder().title("App Password").description("Create an app password in your server's security settings.").build();
+    let ap_group = adw::PreferencesGroup::builder().title("App password").description("Create an app password in your server's security settings.").build();
     ap_group.add(&ap_list);
     let ap_add = gtk::Button::builder().label("Add").css_classes(["suggested-action"]).halign(gtk::Align::End).sensitive(false).build();
     let ap_error = gtk::Label::builder().css_classes(["error"]).wrap(true).xalign(0.0).visible(false).build();
@@ -305,12 +305,12 @@ fn show_dialog(ui: &Rc<Ui>) {
     pages.add_named(&ap_page, Some("app-password"));
     let cancel = gtk::Button::builder().label("Cancel").build();
     let back = gtk::Button::builder().icon_name("go-previous-symbolic").tooltip_text("Back").visible(false).build();
-    let header = adw::HeaderBar::builder().title_widget(&adw::WindowTitle::new("Add Account", "")).show_start_title_buttons(false).show_end_title_buttons(false).build();
+    let header = adw::HeaderBar::builder().title_widget(&adw::WindowTitle::new("Add account", "")).show_start_title_buttons(false).show_end_title_buttons(false).build();
     header.pack_start(&back);
     header.pack_start(&cancel);
     let tv = adw::ToolbarView::builder().content(&gtk::ScrolledWindow::builder().child(&adw::Clamp::builder().child(&pages).build()).hscrollbar_policy(gtk::PolicyType::Never).propagate_natural_height(true).build()).build();
     tv.add_top_bar(&header);
-    let dialog = adw::Dialog::builder().title("Add Account").content_width(420).child(&tv).build();
+    let dialog = adw::Dialog::builder().title("Add account").content_width(420).child(&tv).build();
     let url = Rc::new(RefCell::new(String::new()));
 
     {
@@ -432,7 +432,7 @@ fn show_dialog(ui: &Rc<Ui>) {
                                 Ok(()) => {
                                     dialog.close();
                                 }
-                                Err(e) => util::error(&dialog, "Couldn't Use This Account", &e),
+                                Err(e) => util::error(&dialog, "Couldn't use this account", &e),
                             }
                         });
                     });

@@ -121,7 +121,7 @@ impl Notifier {
     }
 
     fn show_fdo(&self, key: &str, summary: &str, body: &str) {
-        let replaces = self.ids.borrow().get(key).copied().unwrap_or(0);
+        let replaces = *self.ids.borrow_mut().entry(key.to_string()).or_insert(0);
         let hints = glib::VariantDict::new(None);
         hints.insert_value("desktop-entry", &APP_ID.to_variant());
         let args = glib::Variant::tuple_from_iter([
@@ -152,6 +152,15 @@ impl Notifier {
 
     pub fn is_shown(&self, key: &str) -> bool {
         self.ids.borrow().contains_key(key)
+    }
+
+    pub fn shown(&self) -> HashMap<String, u32> {
+        self.ids.borrow().clone()
+    }
+
+    /// Counts notifications a replaced daemon left as shown by this one.
+    pub fn adopt(&self, ids: HashMap<String, u32>) {
+        *self.ids.borrow_mut() = ids;
     }
 
     pub fn withdraw(&self, key: &str) {
@@ -194,18 +203,4 @@ pub fn open_ui(log: &crate::log::Log, key: Option<&str>) {
         }
         Err(e) => log.info(format!("couldn't start the Ripples window: {e}")),
     }
-}
-
-/// Asks a running UI to close its window.
-pub fn hide_ui(bus: &gio::DBusConnection, log: &Rc<crate::log::Log>) {
-    let args = ("hide", Vec::<glib::Variant>::new(), std::collections::HashMap::<String, glib::Variant>::new()).to_variant();
-    let (bus, log) = (bus.clone(), log.clone());
-    glib::spawn_future_local(async move {
-        let r = bus
-            .call_future(Some(APP_ID), "/net/dunevent/Ripples", "org.freedesktop.Application", "ActivateAction", Some(&args), None, gio::DBusCallFlags::NONE, 5_000)
-            .await;
-        if let Err(e) = r {
-            log.debug(format!("hiding the window: {e}"));
-        }
-    });
 }

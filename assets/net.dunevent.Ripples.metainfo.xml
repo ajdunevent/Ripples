@@ -26,7 +26,7 @@
       <li>Conflicts shown with both versions' details and four ways to resolve them</li>
       <li>Exclusion patterns, excluded folders, .no-sync files, and a file size limit</li>
       <li>Optional pausing on metered connections and in power saver mode</li>
-      <li>Tray icon, start at login, and syncing in the background</li>
+      <li>Start at login, and syncing in the background</li>
     </ul>
   </description>
   <launchable type="desktop-id">net.dunevent.Ripples.desktop</launchable>
@@ -71,12 +71,19 @@
       <caption>The Settings tab on a phone</caption>
       <image>https://dev.dunevent.net/aj/Ripples/raw/branch/main/docs/screenshots/settings.png</image>
     </screenshot>
-    <screenshot>
-      <caption>The tray icon and its menu</caption>
-      <image>https://dev.dunevent.net/aj/Ripples/raw/branch/main/docs/screenshots/tray.png</image>
-    </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.0" date="2026-12-25">
+      <description>
+        <ul>
+          <li>After an update, the background service switches to the new version by itself</li>
+          <li>Deleted files and folders no longer come back when another device moved, copied, or re-uploaded them without editing them</li>
+          <li>Deleting a folder that also holds items this device doesn't sync now asks whether to keep them; they used to be deleted from the server and other devices without a word</li>
+          <li>Files deleted on the server are now removed from this device after 30 seconds instead of at a later sync</li>
+          <li>The system tray icon has been removed</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.3" date="2026-12-24">
       <description>
         <p>Metered connections are now judged by the network that actually reaches the server, so an unmetered Wi-Fi or VPN beside mobile data no longer pauses syncing, and the pause names the connection.</p>
@@ -124,7 +131,7 @@
       <description>
         <p>Metainfo updates.</p>
         <ul>
-          <li>Store listing with description, links, brand colours and screenshots</li>
+          <li>Store listing with description, links, brand colours, and screenshots</li>
           <li>The About dialog shows the same developer and links</li>
         </ul>
       </description>

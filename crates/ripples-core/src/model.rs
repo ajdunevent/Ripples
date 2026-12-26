@@ -6,13 +6,19 @@ pub struct LocalState {
     pub inode: u64,
 }
 
+/// Whether `a` is `b` or `b` cut to microseconds or seconds, as some copying tools do.
+fn same_time(a: i64, b: i64) -> bool {
+    [1, 1_000, 1_000_000_000].iter().any(|unit| a == b.div_euclid(*unit) * unit)
+}
+
 impl LocalState {
     /// Directory mtimes change with their contents, so only existence and type count.
+    /// A new inode alone isn't an edit; moving files to other storage changes them all.
     pub fn same_as(&self, other: &LocalState) -> bool {
         if self.is_dir || other.is_dir {
             return self.is_dir == other.is_dir;
         }
-        self.size == other.size && self.mtime_ns == other.mtime_ns && self.inode == other.inode
+        self.size == other.size && (same_time(self.mtime_ns, other.mtime_ns) || same_time(other.mtime_ns, self.mtime_ns))
     }
 }
 
@@ -33,6 +39,11 @@ impl RemoteState {
             return self.is_dir == other.is_dir;
         }
         self.etag.is_some() && self.etag == other.etag
+    }
+
+    /// Like `same_as`, but also true for a file uploaded again without an edit, which gets a new ETag.
+    pub fn unedited_since(&self, base: &RemoteState) -> bool {
+        self.same_as(base) || (!self.is_dir && !base.is_dir && self.size == base.size && self.mtime.is_some() && self.mtime == base.mtime && self.fileid == base.fileid)
     }
 }
 
@@ -69,4 +80,19 @@ pub enum Direction {
     Both,
     UploadOnly,
     DownloadOnly,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_files_are_unchanged() {
+        let a = LocalState { is_dir: false, size: 5, mtime_ns: 1_700_000_000_123_456_789, inode: 1 };
+        for mtime_ns in [a.mtime_ns, 1_700_000_000_123_456_000, 1_700_000_000_000_000_000] {
+            assert!(LocalState { inode: 2, mtime_ns, ..a.clone() }.same_as(&a));
+        }
+        assert!(!LocalState { mtime_ns: a.mtime_ns + 1, ..a.clone() }.same_as(&a));
+        assert!(!LocalState { size: 6, ..a.clone() }.same_as(&a));
+    }
 }

@@ -1,4 +1,4 @@
-//! Sync Issues: a deck of cards, one per issue, ending with a summary.
+//! Sync issues: a deck of cards, one per issue, ending with a summary.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -71,13 +71,13 @@ struct SummaryWidgets {
 
 pub async fn show(ui: &Rc<Ui>) {
     if !ui.wait_ready().await {
-        util::error(&ui.window, "Couldn't Show Sync Issues", "The background service isn't responding.");
+        util::error(&ui.window, "Couldn't show sync issues", "The background service isn't responding.");
         return;
     }
     let carousel = adw::Carousel::builder().vexpand(true).hexpand(true).allow_scroll_wheel(false).build();
     let back = gtk::Button::builder().label("Back").build();
     let next = gtk::Button::builder().label("Next").build();
-    let title = adw::WindowTitle::new("Sync Issues", "");
+    let title = adw::WindowTitle::new("Sync issues", "");
     let header = adw::HeaderBar::builder().title_widget(&title).show_start_title_buttons(false).show_end_title_buttons(false).build();
     header.pack_start(&back);
     header.pack_end(&next);
@@ -94,7 +94,7 @@ pub async fn show(ui: &Rc<Ui>) {
     content.append(&bottom);
     let tv = adw::ToolbarView::builder().content(&content).build();
     tv.add_top_bar(&header);
-    let dialog = adw::Dialog::builder().title("Sync Issues").content_width(460).content_height(680).child(&tv).build();
+    let dialog = adw::Dialog::builder().title("Sync issues").content_width(460).content_height(680).child(&tv).build();
 
     let deck = Rc::new(Deck {
         ui: ui.clone(),
@@ -217,7 +217,7 @@ impl Deck {
         self.back.set_sensitive(i > 0);
         self.next.set_sensitive(i + 1 < n);
         let kind = cards.get(i).map(|c| c.kind);
-        self.title.set_title(if kind == Some(Kind::Conflict) { "Resolve Conflicts" } else { "Sync Issues" });
+        self.title.set_title(if kind == Some(Kind::Conflict) { "Resolve conflicts" } else { "Sync issues" });
         if let Some(f) = cards.get(i).and_then(|c| c.on_show.borrow_mut().take()) {
             drop(cards);
             f();
@@ -321,7 +321,7 @@ impl Deck {
 
     fn deletion_apply(self: &Rc<Self>, card: &Rc<Card>, holder: &gtk::Box, conn: &str, side: &'static str) -> crate::held::OnApply {
         let (d, card, holder, conn) = (Rc::downgrade(self), card.clone(), holder.clone(), conn.to_string());
-        Rc::new(move |delete, restore| {
+        Rc::new(move |delete, restore, keep| {
             let Some(d) = d.upgrade() else { return };
             let Some(page) = holder.first_child() else { return };
             page.set_sensitive(false);
@@ -331,7 +331,7 @@ impl Deck {
             let (dw, card, holder, conn) = (Rc::downgrade(&d), card.clone(), holder.clone(), conn.clone());
             spawn(async move {
                 let r = match dw.upgrade() {
-                    Some(d) => d.ui.daemon.decide_deletes(&conn, &delete, &restore).await,
+                    Some(d) => d.ui.daemon.decide_deletes(&conn, &delete, &restore, &keep).await,
                     None => return,
                 };
                 let Some(d) = dw.upgrade() else { return };
@@ -377,7 +377,7 @@ impl Deck {
         let conflicts: Vec<ConflictInfo> = match self.ui.daemon.conflicts().await {
             Ok(c) => c,
             Err(e) => {
-                util::error(&self.dialog, "Couldn't Load Conflicts", &e);
+                util::error(&self.dialog, "Couldn't load conflicts", &e);
                 Vec::new()
             }
         };
@@ -414,18 +414,18 @@ impl Deck {
         body.set_margin_start(0);
         body.set_margin_end(0);
         body.append(&heading(&c.path, conn_name, kind_text(&c.kind)));
-        let columns = gtk::Box::builder().spacing(12).homogeneous(true).build();
+        let columns = gtk::Box::builder().spacing(6).homogeneous(true).build();
         let mut details = Vec::new();
         let mut buttons: Vec<(gtk::Button, &str)> = Vec::new();
-        for (side, keep, rename, keep_how, rename_how) in [("Local", "Keep Local", "Rename Local", "keep-local", "keep-both"), ("Remote", "Keep Remote", "Rename Remote", "keep-remote", "rename-remote")] {
+        for (side, keep, rename, keep_how, rename_how) in [("Local", "Keep local", "Rename local", "keep-local", "keep-both"), ("Remote", "Keep remote", "Rename remote", "keep-remote", "rename-remote")] {
             let col = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).css_classes(["card"]).build();
-            let inner = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
+            let inner = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_top(12).margin_bottom(12).margin_start(8).margin_end(8).build();
             inner.append(&gtk::Label::builder().label(side).xalign(0.0).css_classes(["heading"]).build());
             let detail = gtk::Label::builder().label("\u{2026}").xalign(0.0).wrap(true).css_classes(["dim-label"]).build();
             inner.append(&detail);
             details.push(detail);
             for (label, how) in [(keep, keep_how), (rename, rename_how)] {
-                let b = gtk::Button::builder().label(label).build();
+                let b = gtk::Button::builder().label(label).can_shrink(true).build();
                 b.set_sensitive(c.resolutions.iter().any(|r| r == how));
                 inner.append(&b);
                 buttons.push((b, how));
@@ -475,12 +475,12 @@ impl Deck {
         body.append(&heading(path, conn_name, &format!("{}.", util::sentence(why))));
         let is_dir = self.ui.config.borrow().connections.iter().find(|c| c.id == conn).is_some_and(|c| c.local_path.join(path).is_dir());
         let actions = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).build();
-        let suggested = suggestion.map(|s| (gtk::Button::builder().label(format!("Rename to \u{201c}{s}\u{201d} and Sync")).css_classes(["suggested-action"]).build(), s.to_string()));
+        let suggested = suggestion.map(|s| (gtk::Button::builder().label(format!("Rename to \u{201c}{s}\u{201d} and sync")).can_shrink(true).css_classes(["suggested-action"]).build(), s.to_string()));
         if let Some((b, _)) = &suggested {
             actions.append(b);
         }
         let rename = gtk::Button::builder().label("Rename\u{2026}").build();
-        let ignore = gtk::Button::builder().label(if is_dir { "Don't Sync This Folder" } else { "Don't Sync This File" }).build();
+        let ignore = gtk::Button::builder().label(if is_dir { "Don't sync this folder" } else { "Don't sync this file" }).build();
         actions.append(&rename);
         actions.append(&ignore);
         body.append(&actions);
@@ -515,7 +515,7 @@ impl Deck {
             let entry = gtk::Entry::builder().text(start.as_str()).activates_default(true).build();
             let dlg = adw::AlertDialog::builder().heading("Rename").extra_child(&entry).build();
             dlg.add_response("cancel", "Cancel");
-            dlg.add_response("rename", "Rename and Sync");
+            dlg.add_response("rename", "Rename and sync");
             dlg.set_response_appearance("rename", adw::ResponseAppearance::Suggested);
             dlg.set_default_response(Some("rename"));
             dlg.set_close_response("cancel");
@@ -538,7 +538,7 @@ impl Deck {
         let shown = if path.is_empty() { conn_name } else { path };
         body.append(&heading(shown, conn_name, &util::sentence(message)));
         body.append(&gtk::Label::builder().label("Ripples tries again on the next sync.").xalign(0.0).wrap(true).css_classes(["dim-label"]).build());
-        let retry = gtk::Button::builder().label("Retry Now").halign(gtk::Align::Start).build();
+        let retry = gtk::Button::builder().label("Retry now").halign(gtk::Align::Start).build();
         body.append(&retry);
         outer.append(&body);
         let card = self.push(Kind::Error, scroll(&outer));

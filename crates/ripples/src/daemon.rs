@@ -116,12 +116,7 @@ impl Daemon {
             Err(e) if !e.matches(gio::DBusError::ServiceUnknown) => return Err(message(&e)),
             Err(_) => {}
         }
-        let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ripples-daemon")));
-        let exe = exe.filter(|p| p.exists()).ok_or("the Ripples background service isn't installed")?;
-        let child = gio::Subprocess::newv(&[exe.as_os_str()], gio::SubprocessFlags::NONE).map_err(|e| e.to_string())?;
-        glib::spawn_future_local(async move {
-            let _ = child.wait_future().await;
-        });
+        spawn_service(&[])?;
         for _ in 0..50 {
             glib::timeout_future(Duration::from_millis(100)).await;
             if let Ok(v) = self.call("GetStatus", None, gio::DBusCallFlags::NO_AUTO_START).await {
@@ -129,6 +124,16 @@ impl Daemon {
             }
         }
         Err("the Ripples background service didn't start".into())
+    }
+
+    /// Has this window's version of the service replace an older one.
+    pub fn replace_older(&self, s: &Status) {
+        if !ripples_ipc::older(&s.version, env!("CARGO_PKG_VERSION")) {
+            return;
+        }
+        if let Err(e) = spawn_service(&["--takeover"]) {
+            eprintln!("couldn't replace the background service: {e}");
+        }
     }
 
     pub async fn config(&self) -> Result<AppConfig, String> {
@@ -160,8 +165,17 @@ impl Daemon {
     pub async fn resolve(&self, conn: &str, path: &str, how: &str) -> Result<Applied, String> {
         self.outcome("Resolve", (conn, path, how).to_variant()).await
     }
-    pub async fn decide_deletes(&self, conn: &str, delete: &[String], restore: &[String]) -> Result<Applied, String> {
+    /// `keep` paths are deleted except for what this device excludes.
+    pub async fn decide_deletes(&self, conn: &str, delete: &[String], restore: &[String], keep: &[String]) -> Result<Applied, String> {
+        if !keep.is_empty() {
+            return self.outcome("DecideDeletesKeeping", (conn, delete, restore, keep).to_variant()).await;
+        }
         self.outcome("DecideDeletes", (conn, delete, restore).to_variant()).await
+    }
+    /// Server entries under the deleted folder `dir` that this device excludes.
+    pub async fn excluded_under(&self, conn: &str, dir: &str) -> Vec<String> {
+        let v = self.call("GetExcludedUnder", Some((conn, dir).to_variant()), gio::DBusCallFlags::NONE).await;
+        v.ok().and_then(|v| v.get::<(Vec<String>,)>()).map(|(p,)| p).unwrap_or_default()
     }
     /// Synced entries directly inside `dir`: path, is_dir, files at or under it.
     pub async fn synced_children(&self, conn: &str, dir: &str) -> Result<Vec<(String, bool, u64)>, String> {
@@ -216,6 +230,18 @@ impl Daemon {
     pub async fn quit(&self) -> Result<(), String> {
         self.call("Quit", None, gio::DBusCallFlags::NO_AUTO_START).await.map(|_| ()).map_err(|e| message(&e))
     }
+}
+
+fn spawn_service(args: &[&str]) -> Result<(), String> {
+    let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ripples-daemon")));
+    let exe = exe.filter(|p| p.exists()).ok_or("the Ripples background service isn't installed")?;
+    let mut argv = vec![exe.as_os_str()];
+    argv.extend(args.iter().map(std::ffi::OsStr::new));
+    let child = gio::Subprocess::newv(&argv, gio::SubprocessFlags::NONE).map_err(|e| e.to_string())?;
+    glib::spawn_future_local(async move {
+        let _ = child.wait_future().await;
+    });
+    Ok(())
 }
 
 fn parse_status(v: &glib::Variant) -> Result<Status, String> {

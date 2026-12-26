@@ -1,18 +1,3 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-  <!-- 
-    Symbolic icon for Ripples
-    Designed for a transparent 16x16 canvas with a currentcolor fill.
-    Canvas diagonal distance from (0,0) to (16,16) is approx 22.627.
-  -->
-  <g fill="none" stroke="currentColor" stroke-width="2.715" stroke-linecap="round">
-    <!-- Top-left concentric ripples -->
-    <circle cx="0" cy="0" r="2.2627" />
-    <circle cx="0" cy="0" r="5.883" />
-    <circle cx="0" cy="0" r="9.5033" />
-
-    <!-- Bottom-right concentric ripples -->
-    <circle cx="16" cy="16" r="2.2627" />
-    <circle cx="16" cy="16" r="5.883" />
-    <circle cx="16" cy="16" r="9.5033" />
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
+  <path fill="#2e3436" d="M0.905 0H3.62A3.62 3.62 0 0 1 0 3.62V0.905A0.905 0.905 0 0 0 0.905 0Z M15.095 16H12.38A3.62 3.62 0 0 1 16 12.38V15.095A0.905 0.905 0 0 0 15.095 16Z M4.526 0H7.24A7.24 7.24 0 0 1 0 7.24V4.526A4.526 4.526 0 0 0 4.526 0Z M11.475 16H8.76A7.24 7.24 0 0 1 16 8.76V11.475A4.526 4.526 0 0 0 11.475 16Z M8.146 0H10.861A10.861 10.861 0 0 1 0 10.861V8.146A8.146 8.146 0 0 0 8.146 0Z M7.854 16H5.139A10.861 10.861 0 0 1 16 5.139V7.854A8.146 8.146 0 0 0 7.854 16Z"/>
 </svg>

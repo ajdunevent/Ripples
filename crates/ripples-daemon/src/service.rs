@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
+use futures_util::future::{abortable, AbortHandle};
+use gio::prelude::{FileExt, FileMonitorExt};
 use ripples_core::account::{self, NamePolicy, ServerInfo};
 use ripples_core::dav::{DavClient, Endpoint};
 use ripples_core::engine::{ConnectionSpec, DeletedOn, Done, Engine, HeldGroupKind, Report, Resolution, RoundError, RoundOptions, TransferProgress, Tuning};
@@ -15,7 +17,7 @@ use crate::accounts::{self, Kind};
 use crate::config::{data_dir, AppConfig, CustomExcludePatterns, SyncConnection};
 use crate::log::Log;
 use crate::policy::{self, Policy};
-use crate::route;
+use crate::{handover, route};
 use crate::push::{Push, PushEvent};
 use crate::watch::{Change, Watcher};
 
@@ -57,6 +59,11 @@ struct RoundOutcome {
     retry_after: Option<Duration>,
 }
 
+/// How long a replacement has to claim the bus name after it gets the state.
+const HANDOVER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Flatpak is still finishing the update when the marker appears.
+const UPDATE_SETTLE: Duration = Duration::from_secs(5);
+const UPDATE_RETRY: Duration = Duration::from_secs(3600);
 /// Attempts at a resolution before it is reported as failed, and the wait between them.
 const SLOW_ROUND: Duration = Duration::from_secs(2);
 const APPLY_ATTEMPTS: u32 = 3;
@@ -160,7 +167,12 @@ fn deleted_on_name(d: DeletedOn) -> String {
 }
 
 fn held_delete(h: &ripples_core::engine::HeldDelete) -> HeldDelete {
-    HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on: deleted_on_name(h.deleted_on), files: h.files }
+    HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on: deleted_on_name(h.deleted_on), files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total }
+}
+
+fn held_from(h: &HeldDelete) -> ripples_core::engine::HeldDelete {
+    let deleted_on = if h.deleted_on == "local" { DeletedOn::Local } else { DeletedOn::Remote };
+    ripples_core::engine::HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on, files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total }
 }
 
 fn held_groups(engine: &Engine) -> Vec<HeldGroup> {
@@ -214,9 +226,11 @@ struct Conn {
     timer: RefCell<Option<glib::SourceId>>,
     /// Kept until no held delete overlaps them, since a folder's parts can take several rounds.
     approve_deletes: RefCell<Vec<String>>,
+    keep_excluded: RefCell<Vec<String>>,
     restore_deletes: RefCell<Vec<String>>,
     status: RefCell<ConnStatus>,
     /// Told the outcome of the next round that starts.
+    abort: RefCell<Option<AbortHandle>>,
     waiters: RefCell<Vec<futures_channel::oneshot::Sender<Result<RoundOutcome, String>>>>,
 }
 
@@ -229,8 +243,33 @@ enum AccountState {
     Ready { label: String, info: Box<Option<ServerInfo>> },
 }
 
+/// Marks work a handover has to wait for; dropping it rechecks whether one can go ahead.
+pub struct Busy(Weak<Service>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if let Some(s) = self.0.upgrade() {
+            s.busy.set(s.busy.get() - 1);
+            s.settle();
+        }
+    }
+}
+
 pub struct Service {
     me: RefCell<Weak<Service>>,
+    busy: Cell<u32>,
+    /// Set once the state is handed over or the daemon is quitting: nothing new starts.
+    frozen: Cell<bool>,
+    /// Replacements waiting for a safe moment.
+    takers: RefCell<Vec<futures_channel::oneshot::Sender<String>>>,
+    /// State from a replaced daemon that applies once its connections are up.
+    carried: RefCell<handover::State>,
+    commit: Option<String>,
+    window_open: Cell<bool>,
+    update_installed: Cell<bool>,
+    update_ready: Cell<bool>,
+    update_tried: Cell<bool>,
+    update_monitor: RefCell<Option<gio::FileMonitor>>,
     pub log: Rc<Log>,
     bus: gio::DBusConnection,
     background_message: RefCell<String>,
@@ -255,8 +294,6 @@ pub struct Service {
     on_login: RefCell<Option<LoginHandler>>,
     login_cancel: RefCell<Option<Rc<Cell<bool>>>>,
     notifier: RefCell<Option<crate::notify::Notifier>>,
-    tray: RefCell<Option<crate::tray::Tray>>,
-    on_quit: RefCell<Option<Box<dyn Fn()>>>,
     /// Server file ids this daemon changed recently, to skip the push echoes of its own writes.
     own_fileids: RefCell<std::collections::HashMap<String, std::time::Instant>>,
     on_config: RefCell<Option<Box<dyn Fn()>>>,
@@ -264,7 +301,7 @@ pub struct Service {
     deferred_push: RefCell<Vec<Option<Vec<String>>>>,
     on_battery: Cell<bool>,
     names: RefCell<NamePolicy>,
-    /// Server, login and password for the notifications app, when the server has it.
+    /// Server, login, and password for the notifications app, when the server has it.
     notify_creds: RefCell<Option<(String, String, zeroize::Zeroizing<String>)>>,
     /// Newest server notification already seen.
     notify_seen: Cell<i64>,
@@ -296,6 +333,16 @@ impl Service {
             .expect("inotify unavailable");
             Service {
                 me: RefCell::new(weak.clone()),
+                busy: Cell::new(0),
+                frozen: Cell::new(false),
+                takers: RefCell::default(),
+                carried: RefCell::default(),
+                commit: ripples_ipc::flatpak_commit(),
+                window_open: Cell::new(true),
+                update_installed: Cell::new(false),
+                update_ready: Cell::new(false),
+                update_tried: Cell::new(false),
+                update_monitor: RefCell::default(),
                 log,
                 bus,
                 background_message: RefCell::default(),
@@ -320,8 +367,6 @@ impl Service {
                 on_login: RefCell::default(),
                 login_cancel: RefCell::default(),
                 notifier: RefCell::default(),
-                tray: RefCell::default(),
-                on_quit: RefCell::default(),
                 own_fileids: RefCell::default(),
                 deferred_push: RefCell::default(),
                 on_config: RefCell::default(),
@@ -371,47 +416,8 @@ impl Service {
             });
             *svc.notifier.borrow_mut() = Some(n);
         }
-        {
-            let w = Rc::downgrade(&svc);
-            let dark = svc.config.borrow().tray_icon_dark;
-            let tray = crate::tray::Tray::new(dark, move |a| {
-                let Some(s) = w.upgrade() else { return };
-                match a {
-                    crate::tray::TrayAction::Open => s.open_ui(),
-                    crate::tray::TrayAction::Hide => crate::notify::hide_ui(&s.bus, &s.log),
-                    crate::tray::TrayAction::SyncNow => s.sync_now(),
-                    crate::tray::TrayAction::TogglePause => s.set_paused(!s.user_paused.get()),
-                    crate::tray::TrayAction::Quit => {
-                        if let Some(q) = s.on_quit.borrow().as_ref() {
-                            q();
-                        }
-                    }
-                }
-            });
-            *svc.tray.borrow_mut() = Some(tray);
-            svc.apply_tray_config();
-            let (w1, w2) = (Rc::downgrade(&svc), Rc::downgrade(&svc));
-            // The watch lasts as long as the connection.
-            let _ = gio::bus_watch_name_on_connection(
-                &svc.bus,
-                "net.dunevent.Ripples",
-                gio::BusNameWatcherFlags::NONE,
-                move |_, _, _| {
-                    if let Some(s) = w1.upgrade() {
-                        if let Some(t) = s.tray.borrow().as_ref() {
-                            t.set_ui_running(true);
-                        }
-                    }
-                },
-                move |_, _| {
-                    if let Some(s) = w2.upgrade() {
-                        if let Some(t) = s.tray.borrow().as_ref() {
-                            t.set_ui_running(false);
-                        }
-                    }
-                },
-            );
-        }
+        svc.watch_window();
+        svc.watch_updates();
         {
             let w = Rc::downgrade(&svc);
             policy::watch_battery(move |b| {
@@ -477,6 +483,10 @@ impl Service {
     /// Shows server notifications newer than any seen. The first fetch only records what's there.
     async fn fetch_server_notifications(&self) {
         let Some((server, login, pass)) = self.notify_creds.borrow().clone() else { return };
+        if self.frozen.get() {
+            return;
+        }
+        let _busy = self.busy();
         let list = match account::notifications(&server, &login, &pass).await {
             Ok(l) => l,
             Err(e) => {
@@ -504,25 +514,151 @@ impl Service {
         }
     }
 
-    pub fn set_quit_handler(&self, f: impl Fn() + 'static) {
-        *self.on_quit.borrow_mut() = Some(Box::new(f));
+    fn watch_window(&self) {
+        let (w1, w2) = (self.me.borrow().clone(), self.me.borrow().clone());
+        // The watch lasts as long as the connection.
+        let _ = gio::bus_watch_name_on_connection(
+            &self.bus,
+            "net.dunevent.Ripples",
+            gio::BusNameWatcherFlags::NONE,
+            move |_, _, _| {
+                if let Some(s) = w1.upgrade() {
+                    s.window_open.set(true);
+                }
+            },
+            move |_, _| {
+                if let Some(s) = w2.upgrade() {
+                    s.window_open.set(false);
+                    s.settle();
+                }
+            },
+        );
     }
 
-    fn apply_tray_config(&self) {
-        let enabled = self.config.borrow().tray_enabled;
-        if let Some(t) = self.tray.borrow().as_ref() {
-            if enabled {
-                if let Err(e) = t.enable() {
-                    self.log.info(format!("tray unavailable: {e}"));
-                }
-            } else {
-                t.disable();
+    fn watch_updates(&self) {
+        if !crate::autostart::in_flatpak() {
+            return;
+        }
+        let marker = gio::File::for_path(ripples_ipc::REPLACED_MARKER);
+        match marker.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+            Ok(m) => {
+                let w = self.me.borrow().clone();
+                m.connect_changed(move |_, _, _, _| {
+                    if let Some(s) = w.upgrade() {
+                        s.check_replaced();
+                    }
+                });
+                *self.update_monitor.borrow_mut() = Some(m);
             }
+            Err(e) => self.log.info(format!("updates won't be noticed: {e}")),
+        }
+        self.check_replaced();
+    }
+
+    fn check_replaced(&self) {
+        if std::path::Path::new(ripples_ipc::REPLACED_MARKER).exists() && !self.update_installed.replace(true) {
+            self.log.info("an update was installed; switching to it when idle and the window is closed");
+            let me = self.me();
+            glib::timeout_add_local_once(UPDATE_SETTLE, move || {
+                me.update_ready.set(true);
+                me.settle();
+            });
         }
     }
 
-    pub fn open_ui(&self) {
-        crate::notify::open_ui(&self.log, None);
+    pub fn busy(&self) -> Busy {
+        self.busy.set(self.busy.get() + 1);
+        Busy(self.me.borrow().clone())
+    }
+
+    pub fn frozen(&self) -> bool {
+        self.frozen.get()
+    }
+
+    /// Stops anything new from starting before the daemon quits.
+    pub fn freeze(&self) {
+        self.frozen.set(true);
+    }
+
+    /// The state for a replacement, once nothing is in progress.
+    pub async fn hand_over(&self) -> Result<String, String> {
+        let (tx, rx) = futures_channel::oneshot::channel();
+        self.takers.borrow_mut().push(tx);
+        self.settle();
+        rx.await.map_err(|_| "not handed over".to_string())
+    }
+
+    /// Hands over, or switches to an installed update, if this is a safe moment.
+    fn settle(&self) {
+        if self.busy.get() > 0 || self.frozen.get() {
+            return;
+        }
+        let taker = self.takers.borrow_mut().pop();
+        if let Some(tx) = taker {
+            self.freeze();
+            self.log.info("handing over to another version");
+            let _ = tx.send(serde_json::to_string(&self.handover_state()).unwrap_or_default());
+            let me = self.me();
+            glib::timeout_add_local_once(HANDOVER_TIMEOUT, move || me.thaw());
+            return;
+        }
+        if self.update_ready.get() && !self.window_open.get() && !self.update_tried.replace(true) {
+            self.log.info("starting the installed version");
+            let me = self.me();
+            glib::spawn_future_local(async move {
+                if let Err(e) = handover::spawn_installed(&me.bus).await {
+                    me.log.info(format!("couldn't start the installed version: {e}"));
+                }
+                glib::timeout_future(UPDATE_RETRY).await;
+                me.update_tried.set(false);
+                me.settle();
+            });
+        }
+    }
+
+    /// Carries on after a replacement took the state but not the bus name.
+    fn thaw(&self) {
+        self.log.info("the other version didn't take over; carrying on");
+        self.frozen.set(false);
+        if self.client.borrow().is_none() {
+            self.restart();
+        } else {
+            self.request_all(false);
+        }
+        self.settle();
+    }
+
+    fn handover_state(&self) -> handover::State {
+        let mut st = self.carried.borrow().clone();
+        st.paused = self.user_paused.get();
+        for (id, c) in self.conns.borrow().iter() {
+            let cs = handover::ConnState {
+                held: c.engine.held().iter().map(held_delete).collect(),
+                approve: c.approve_deletes.borrow().iter().cloned().collect(),
+                keep_excluded: c.keep_excluded.borrow().clone(),
+                restore: c.restore_deletes.borrow().iter().cloned().collect(),
+                ..(&*c.status.borrow()).into()
+            };
+            st.connections.insert(id.clone(), cs);
+        }
+        st.shown = self.notifier.borrow().as_ref().map(|n| n.shown()).unwrap_or_default();
+        st.links = self.notify_links.borrow().clone();
+        if self.notify_seen.get() != i64::MAX {
+            st.newest_notification = Some(self.notify_seen.get());
+        }
+        st.unreachable_secs = self.unreachable_since.get().map(|t| t.elapsed().as_secs());
+        st
+    }
+
+    /// Takes over the state of the daemon this one replaces.
+    pub fn adopt(&self, st: handover::State) {
+        self.user_paused.set(st.paused);
+        if let Some(n) = self.notifier.borrow().as_ref() {
+            n.adopt(st.shown.clone());
+        }
+        *self.notify_links.borrow_mut() = st.links.clone();
+        self.unreachable_since.set(st.unreachable_secs.and_then(|s| std::time::Instant::now().checked_sub(Duration::from_secs(s))));
+        *self.carried.borrow_mut() = st;
     }
 
     fn me(&self) -> Rc<Service> {
@@ -541,7 +677,7 @@ impl Service {
         self.config.borrow().clone()
     }
 
-    /// Validates, saves and applies a full config from the UI.
+    /// Validates, saves, and applies a full config from the UI.
     pub fn set_config_handler(&self, f: impl Fn() + 'static) {
         *self.on_config.borrow_mut() = Some(Box::new(f));
     }
@@ -621,8 +757,6 @@ impl Service {
             let mut a = old.clone();
             let mut b = new.clone();
             for c in [&mut a, &mut b] {
-                c.tray_enabled = true;
-                c.tray_icon_dark = false;
                 c.notifications_enabled = true;
                 c.notify_server = true;
                 c.notify_conflicts = true;
@@ -643,7 +777,6 @@ impl Service {
             self.apply_autostart(true);
         }
         if light {
-            self.apply_tray_config();
             if let Some(c) = self.client.borrow().as_ref() {
                 c.rate_limit().set_kib_per_sec(self.config.borrow().bandwidth_limit_kbps);
             }
@@ -735,11 +868,14 @@ impl Service {
 
     /// Tears down and rebuilds everything that depends on config or credentials.
     pub fn restart(&self) {
-        self.apply_tray_config();
         self.generation.set(self.generation.get() + 1);
         for (id, c) in std::mem::take(&mut *self.conns.borrow_mut()) {
             self.watcher.unwatch(&id);
             c.waiters.borrow_mut().clear();
+            // Its plan could undo changes made after the new round starts.
+            if let Some(a) = c.abort.borrow_mut().take() {
+                a.abort();
+            }
         }
         self.push.borrow_mut().take();
         self.push_up.set(false);
@@ -760,6 +896,7 @@ impl Service {
     }
 
     async fn setup(self: Rc<Self>, generation: u64) {
+        let _busy = self.busy();
         let config = self.config.borrow().clone();
         if config.active_account_id.is_none() {
             *self.account.borrow_mut() = AccountState::None("no account".into());
@@ -773,6 +910,9 @@ impl Service {
                 }
                 self.reachable();
                 self.withdraw("account");
+                if let Some(id) = self.carried.borrow_mut().newest_notification.take() {
+                    self.notify_seen.set(id);
+                }
                 *self.names.borrow_mut() = info.as_ref().map(|i| i.names.clone()).unwrap_or_default();
                 client.rate_limit().set_kib_per_sec(config.bandwidth_limit_kbps);
                 let names = info.as_ref().map(|i| i.names.clone()).unwrap_or_default();
@@ -813,9 +953,9 @@ impl Service {
                     return;
                 }
                 self.log.info(format!("account unavailable: {e}"));
-                if e.needs_user {
+                if e.needs_user && !self.shown("account") {
                     self.notify(Category::SignIn, "account", "Ripples can't sign in", &format!("{}. Syncing is stopped until this is resolved.", sentence(&e.to_string())));
-                } else {
+                } else if !e.needs_user {
                     self.unreachable(&e.message);
                 }
                 self.sign_in_needed.set(e.needs_user);
@@ -824,7 +964,10 @@ impl Service {
                 *self.retry_account.borrow_mut() = Some(glib::timeout_add_local_once(ACCOUNT_RETRY, move || {
                     if let Some(s) = w.upgrade() {
                         s.retry_account.borrow_mut().take();
-                        s.restart();
+                        // A thaw restarts it.
+                        if !s.frozen() {
+                            s.restart();
+                        }
                     }
                 }));
             }
@@ -919,12 +1062,18 @@ impl Service {
             Ok(n) => self.log.debug(format!("[{}] watching {n} directories", c.name)),
             Err(e) => self.log.info(format!("[{}] file watching unavailable: {e}; relying on periodic scans", c.name)),
         }
+        let carried = self.carried.borrow_mut().connections.remove(&c.id).unwrap_or_default();
+        engine.resume_held(carried.held.iter().map(held_from).collect());
         let status = ConnStatus {
             id: c.id.clone(),
             name: c.name.clone(),
             local_path: c.local_path.display().to_string(),
             skipped: skip_infos(&engine, names),
             conflicts: engine.journal().conflicts().map(|v| v.len()).unwrap_or(0),
+            held: held_groups(&engine),
+            last_sync: carried.last_sync,
+            last_error: carried.last_error,
+            errors: carried.errors,
             ..Default::default()
         };
         Ok(Rc::new(Conn {
@@ -933,9 +1082,11 @@ impl Service {
             running: Cell::new(false),
             pending: RefCell::default(),
             timer: RefCell::default(),
-            approve_deletes: RefCell::default(),
-            restore_deletes: RefCell::default(),
+            approve_deletes: RefCell::new(carried.approve),
+            keep_excluded: RefCell::new(carried.keep_excluded),
+            restore_deletes: RefCell::new(carried.restore),
             status: RefCell::new(status),
+            abort: RefCell::default(),
             waiters: RefCell::default(),
         }))
     }
@@ -1085,7 +1236,7 @@ impl Service {
     }
 
     async fn run(self: Rc<Self>, c: Rc<Conn>, generation: u64) {
-        if c.running.get() || !c.pending.borrow().any {
+        if self.frozen.get() || c.running.get() || !c.pending.borrow().any {
             return;
         }
         if let Some(why) = self.hold_reason().filter(|why| !c.pending.borrow().force || why == "offline") {
@@ -1095,7 +1246,8 @@ impl Service {
         }
         let p = std::mem::take(&mut *c.pending.borrow_mut());
         let waiters = std::mem::take(&mut *c.waiters.borrow_mut());
-        let opts = RoundOptions { full_local_scan: p.full, dirty: p.dirty, approve_deletes: c.approve_deletes.borrow().clone(), restore_deletes: std::mem::take(&mut *c.restore_deletes.borrow_mut()) };
+        let opts = RoundOptions { full_local_scan: p.full, dirty: p.dirty, approve_deletes: c.approve_deletes.borrow().clone(), keep_excluded: c.keep_excluded.borrow().clone(), restore_deletes: std::mem::take(&mut *c.restore_deletes.borrow_mut()) };
+        let _busy = self.busy();
         c.running.set(true);
         c.status.borrow_mut().syncing = true;
         {
@@ -1108,8 +1260,11 @@ impl Service {
             });
         }
         self.emit_status();
-        let result = c.engine.round(&opts).await;
+        let (round, abort) = abortable(c.engine.round(&opts));
+        *c.abort.borrow_mut() = Some(abort);
+        let result = round.await;
         c.running.set(false);
+        let Ok(result) = result else { return };
         if generation != self.generation.get() {
             return;
         }
@@ -1208,16 +1363,28 @@ impl Service {
             self.reachable();
         }
         let held: u64 = r.held_deletes.iter().map(|h| h.files).sum();
-        if held > 0 {
-            if c.status.borrow().held.is_empty() {
+        if !r.held_deletes.is_empty() {
+            let key = format!("mass-delete:{}", c.cfg.id);
+            let before: HashSet<String> = c.status.borrow().held.iter().flat_map(|g| g.members.iter().map(|m| m.path.clone())).collect();
+            let excluding = r.held_deletes.iter().find(|h| h.excluded_total > 0 && !before.contains(&h.path));
+            if let Some(h) = excluding {
+                self.log.info(format!("[{name}] deleting {} is waiting for a decision: it holds {} on the server that this device doesn't sync", h.path, count(h.excluded_total as usize, "item", "items")));
+                let folder = ripples_core::dav::path::file_name(&h.path);
+                self.notify(Category::Deletions, &key, "Deletion waiting for confirmation", &format!("Deleting {folder} in {name} would also delete items this device doesn't sync. Open Ripples to review."));
+            } else if before.is_empty() {
                 self.log.info(format!("[{name}] {held} deletions are waiting for a decision"));
-                self.notify(Category::Deletions, &format!("mass-delete:{}", c.cfg.id), "Deletions waiting for confirmation", &format!("{held} files would be deleted in {name}. Open Ripples to review."));
+                if !self.shown(&key) {
+                    self.notify(Category::Deletions, &key, "Deletions waiting for confirmation", &format!("{held} files would be deleted in {name}. Open Ripples to review."));
+                }
             }
-        } else if !c.status.borrow().held.is_empty() {
+        } else {
             self.withdraw(&format!("mass-delete:{}", c.cfg.id));
         }
         let overlaps = |a: &str| r.held_deletes.iter().any(|h| a.is_empty() || h.path == a || h.path.starts_with(&format!("{a}/")) || a.starts_with(&format!("{}/", h.path)));
-        c.approve_deletes.borrow_mut().retain(|a| overlaps(a.trim_matches('/')));
+        let unfinished = |a: &str| r.errors.iter().map(|(p, _)| p).chain(&r.deferred).any(|p| under_or_at(p, a));
+        for list in [&c.approve_deletes, &c.keep_excluded] {
+            list.borrow_mut().retain(|a| overlaps(a.trim_matches('/')) || unfinished(a.trim_matches('/')));
+        }
         if !r.new_conflicts.is_empty() {
             let first = &r.new_conflicts[0];
             let body = match r.new_conflicts.len() {
@@ -1261,7 +1428,8 @@ impl Service {
             p.any = true;
             p.dirty.extend(r.dirty_again.iter().cloned());
         }
-        if !r.errors.is_empty() {
+        // Deletions still settling report only a retry time.
+        if !r.errors.is_empty() || r.retry_after.is_some() {
             p.any = true;
         }
         let again = p.any;
@@ -1272,17 +1440,19 @@ impl Service {
         }
     }
 
-    /// Held deletes at or under `approve` paths go ahead; those under `restore` are copied back.
-    pub async fn decide_deletes(&self, conn: &str, approve: Vec<String>, restore: Vec<String>) -> Result<&'static str, String> {
+    /// Held deletes at or under `approve` paths go ahead, as do those under `keep`, which leave
+    /// entries excluded here on the server; those under `restore` are copied back.
+    pub async fn decide_deletes(&self, conn: &str, approve: Vec<String>, restore: Vec<String>, keep: Vec<String>) -> Result<&'static str, String> {
         let c = self.conn(conn)?;
-        let decided: Vec<String> = approve.iter().chain(&restore).cloned().collect();
+        let decided: Vec<String> = approve.iter().chain(&restore).chain(&keep).cloned().collect();
+        c.keep_excluded.borrow_mut().extend(keep);
         c.approve_deletes.borrow_mut().extend(approve);
         c.restore_deletes.borrow_mut().extend(restore);
         let dirs: Vec<String> = decided.iter().map(|p| ripples_core::dav::path::parent(p).to_string()).collect();
         let targets = decided.clone();
         self.apply(&c, false, &dirs, &targets, move |c, o| {
             let held = c.engine.held_groups();
-            let still = held.iter().flat_map(|g| &g.members).any(|m| decided.iter().any(|d| m.path == *d || m.path.starts_with(&format!("{d}/")) || d.starts_with(&format!("{}/", m.path))));
+            let still = held.iter().flat_map(|g| &g.members).any(|m| decided.iter().any(|d| m.path == *d || m.path.starts_with(&format!("{d}/")) || (d.starts_with(&format!("{}/", m.path)) && c.engine.is_synced(d))));
             if still && o.retry_after.is_none() {
                 return Some("the deletions are still waiting".into());
             }
@@ -1294,6 +1464,10 @@ impl Service {
     pub fn held_children(&self, conn: &str, dir: &str) -> Result<Vec<(String, bool, u64)>, String> {
         let c = self.conn(conn)?;
         Ok(c.engine.synced_children(dir))
+    }
+
+    pub fn excluded_under(&self, conn: &str, dir: &str) -> Result<Vec<String>, String> {
+        Ok(self.conn(conn)?.engine.excluded_under(dir))
     }
 
     pub async fn list_accounts(&self) -> AccountList {
@@ -1469,10 +1643,10 @@ impl Service {
 
     pub async fn resolve(self: Rc<Self>, conn: &str, path: &str, how: &str) -> Result<&'static str, String> {
         let (how, label) = match how {
-            "keep-local" => (Resolution::KeepLocal, "Keep Local"),
-            "keep-remote" => (Resolution::KeepRemote, "Keep Remote"),
-            "keep-both" => (Resolution::KeepBoth, "Rename Local"),
-            "rename-remote" => (Resolution::KeepBothRenameRemote, "Rename Remote"),
+            "keep-local" => (Resolution::KeepLocal, "Keep local"),
+            "keep-remote" => (Resolution::KeepRemote, "Keep remote"),
+            "keep-both" => (Resolution::KeepBoth, "Rename local"),
+            "rename-remote" => (Resolution::KeepBothRenameRemote, "Rename remote"),
             _ => return Err(format!("unknown resolution {how}")),
         };
         let c = self.conn(conn)?;
@@ -1610,6 +1784,8 @@ impl Service {
         let theme = cached.filter(|_| cfg.apply_server_theming);
         drop(cfg);
         Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            commit: self.commit.clone(),
             state,
             active_account_id: active,
             theme,
@@ -1640,9 +1816,6 @@ impl Service {
             if !message.is_empty() && self.background_message.replace(message.clone()) != message {
                 crate::autostart::set_status(&self.bus, &message);
             }
-        }
-        if let Some(t) = self.tray.borrow().as_ref() {
-            t.update(&status, self.user_paused.get(), self.config.borrow().tray_icon_dark);
         }
         if let Some(f) = self.on_status.borrow().as_ref() {
             f(&status);
@@ -1692,7 +1865,9 @@ impl Service {
         let cancel = Rc::new(Cell::new(false));
         *self.login_cancel.borrow_mut() = Some(cancel.clone());
         let me = self.clone();
+        let busy = self.busy();
         glib::spawn_future_local(async move {
+            let _busy = busy;
             let result = match crate::login::wait(&started, || cancel.get()).await {
                 Ok(g) => me.add_direct_account(&g.server, &g.login_name, &g.app_password).await,
                 Err(e) => Err(e),

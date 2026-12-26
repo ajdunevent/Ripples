@@ -62,8 +62,8 @@ pub fn show(ui: &Rc<Ui>, editing: Option<SyncConnection>) {
     let label = |text: String| gtk::Label::builder().label(text).css_classes(["dim-label"]).wrap(true).xalign(0.0).build();
     let local_label = label(chosen_local.borrow().as_ref().map(|p| util::tilde(p)).unwrap_or_else(|| "No folder chosen yet".into()));
     let remote_label = label(chosen_remote.borrow().as_ref().map(|s| remote_display(s)).unwrap_or_else(|| "No folder chosen yet".into()));
-    let choose_local = gtk::Button::builder().label("Choose Local Folder\u{2026}").build();
-    let choose_remote = gtk::Button::builder().label("Choose Remote Folder\u{2026}").build();
+    let choose_local = gtk::Button::builder().label("Choose local folder\u{2026}").build();
+    let choose_remote = gtk::Button::builder().label("Choose remote folder\u{2026}").build();
     let overlap = gtk::Label::builder().css_classes(["error"]).wrap(true).xalign(0.0).visible(false).build();
     let next = gtk::Button::builder().label("Next").css_classes(["suggested-action"]).sensitive(false).build();
     let cancel1 = gtk::Button::builder().label("Cancel").build();
@@ -113,7 +113,7 @@ pub fn show(ui: &Rc<Ui>, editing: Option<SyncConnection>) {
     let tree_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
     let tree_scroller = gtk::ScrolledWindow::builder().child(&tree_list).vexpand(true).hscrollbar_policy(gtk::PolicyType::Never).build();
     let content2 = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(6).margin_top(24).margin_bottom(12).margin_start(24).margin_end(24).build();
-    content2.append(&heading("Choose What to Sync"));
+    content2.append(&heading("Choose what to sync"));
     content2.append(&label("Uncheck any folders you don't want included. Everything is included by default.".into()));
     content2.append(&tree_scroller);
     let row2 = gtk::Box::builder().spacing(12).halign(gtk::Align::End).margin_top(12).margin_bottom(12).margin_start(12).margin_end(12).build();
@@ -130,7 +130,7 @@ pub fn show(ui: &Rc<Ui>, editing: Option<SyncConnection>) {
     let tv = adw::ToolbarView::builder().content(&stack).build();
     tv.add_top_bar(&adw::HeaderBar::builder().show_start_title_buttons(false).show_end_title_buttons(false).build());
     let dialog = adw::Dialog::builder()
-        .title(if editing.is_some() { "Edit Folder" } else { "Add Folder to Sync" })
+        .title(if editing.is_some() { "Edit folder" } else { "Add folder to sync" })
         .content_width(420)
         .content_height(560)
         .child(&tv)
@@ -268,7 +268,7 @@ pub fn show(ui: &Rc<Ui>, editing: Option<SyncConnection>) {
                         dialog.close();
                     }
                     Err(e) => {
-                        util::error(&dialog, "Couldn't Save", &e);
+                        util::error(&dialog, "Couldn't save", &e);
                         b.set_sensitive(true);
                     }
                 }
