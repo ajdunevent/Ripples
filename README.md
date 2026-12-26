@@ -91,6 +91,10 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 - Sync Connections cannot nest or overlap
 - Symlinks are ignored
 
+## Feedback and support
+
+Bugs and ideas are welcome in the [issue tracker](https://dev.dunevent.net/aj/Ripples/issues). If you would like to support the work, [donations](https://dunevent.net/donate) are appreciated.
+
 ## AI Disclaimer
 
 This project has relied extensively on AI-assisted development, primarily Anthropic's Claude (various models), under human direction and manual testing.
