@@ -56,7 +56,9 @@ fn main() {
         }
     };
 
-    if let Some(st) = carried {
+    let mut switched = None;
+    if let Some((st, from)) = carried {
+        switched = Some(from);
         log.info("taking over from another version");
         svc.adopt(st);
         // It was quit in the meantime.
@@ -81,6 +83,12 @@ fn main() {
             move |_, _| {
                 if !started.replace(true) {
                     log.info("bus name acquired");
+                    match switched.as_deref() {
+                        None => {}
+                        Some("") => log.info(concat!("updated from an older version to ", env!("CARGO_PKG_VERSION"))),
+                        Some(env!("CARGO_PKG_VERSION")) => log.info(concat!("updated to another build of ", env!("CARGO_PKG_VERSION"))),
+                        Some(v) => log.info(format!("updated from {v} to {}", env!("CARGO_PKG_VERSION"))),
+                    }
                     svc.restart();
                     svc.apply_autostart(false);
                 }

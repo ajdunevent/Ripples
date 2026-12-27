@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -31,6 +31,7 @@ pub struct ConnectionSpec {
     pub no_access: Option<String>,
 }
 
+type CountHandler = Rc<dyn Fn(u64, u64, u64)>;
 type ProgressHandler = Rc<dyn Fn(&TransferProgress)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -346,6 +347,7 @@ pub struct Engine {
     gone_dirs: RefCell<HashMap<String, GoneDir>>,
     progress: RefCell<Option<ProgressHandler>>,
     on_changes: RefCell<Option<Rc<dyn Fn()>>>,
+    on_transferred: RefCell<Option<CountHandler>>,
     written: RefCell<Vec<String>>,
     root_ids: RefCell<Option<HashSet<String>>>,
     /// Conflicted files last compared in this state (local size and mtime, remote ETag).
@@ -373,6 +375,7 @@ impl Engine {
             root_ids: RefCell::default(),
             rechecked: RefCell::default(),
             on_changes: RefCell::default(),
+            on_transferred: RefCell::default(),
             progress: RefCell::default(),
         }
     }
@@ -380,6 +383,11 @@ impl Engine {
     /// Called when a round has finished comparing and starts changing either side.
     pub fn set_changes_handler(&self, f: impl Fn() + 'static) {
         *self.on_changes.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Called with a round's number of uploads and downloads before the first and after each.
+    pub fn set_count_handler(&self, f: impl Fn(u64, u64, u64) + 'static) {
+        *self.on_transferred.borrow_mut() = Some(Rc::new(f));
     }
 
     /// Called at most every 250 ms per transfer, and once when it finishes.
@@ -1425,12 +1433,23 @@ impl Engine {
 
         let blocked = failed.clone();
         let failed_cell = RefCell::new(failed);
+        let uploads = transfers.iter().filter(|p| matches!(p.decision, Decision::Upload(_))).count() as u64;
+        let downloads = transfers.iter().filter(|p| p.decision == Decision::Download).count() as u64;
+        let finished = Cell::new(0);
+        let on_transferred = self.on_transferred.borrow().clone();
+        let count = || {
+            if let Some(f) = &on_transferred {
+                f(uploads, downloads, finished.get());
+            }
+        };
+        count();
         stream::iter(transfers)
             .for_each_concurrent(self.tuning.parallel_transfers.max(1), |p| {
                 let item = by_path[p.path.as_str()];
                 let blocked = &blocked;
                 let report_cell = &report_cell;
                 let failed_cell = &failed_cell;
+                let (count, finished) = (&count, &finished);
                 async move {
                     if blocked.iter().any(|f| under_or_at(&p.path, f)) {
                         return;
@@ -1481,6 +1500,10 @@ impl Engine {
                             report_cell.borrow_mut().errors.push((p.path.clone(), e.to_string()));
                             failed_cell.borrow_mut().push(p.path.clone());
                         }
+                    }
+                    if !matches!(p.decision, Decision::Compare { .. }) {
+                        finished.set(finished.get() + 1);
+                        count();
                     }
                 }
             })

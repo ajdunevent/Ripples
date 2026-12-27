@@ -363,15 +363,17 @@ impl DavClient {
         }
         let stream = file_range_stream(src, 0, size, &self.limit)?;
         m.set_request_body(Some("application/octet-stream"), Some(&stream), size as isize);
-        let p = Progress::new(progress, 0);
+        // Complete only once the server has answered.
+        let unanswered = |n: u64| progress(n.min(size.saturating_sub(1)));
+        let p = Progress::new(&unanswered, 0);
+        p.done();
         let sent = Rc::new(Cell::new(0u64));
         let id = { let sent = sent.clone(); m.connect_wrote_body_data(move |_, n| sent.set(sent.get() + n as u64)) };
         let poll = watch_counter(&sent, &p);
         let r = futures_select(self.exchange(&m, "PUT", rel, &[200, 201, 204]), poll).await;
         m.disconnect(id);
         r?;
-        p.bytes.set(size);
-        p.done();
+        progress(size);
         Ok(put_result(&m))
     }
 

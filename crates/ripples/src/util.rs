@@ -79,3 +79,15 @@ pub async fn keep_or_delete(parent: &impl IsA<gtk::Widget>, heading: &str, body:
     d.set_close_response("cancel");
     d.choose_future(Some(parent)).await
 }
+
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}

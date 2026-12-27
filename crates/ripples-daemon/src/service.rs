@@ -69,6 +69,10 @@ struct RoundOutcome {
 const HANDOVER_TIMEOUT: Duration = Duration::from_secs(15);
 /// Flatpak is still finishing the update when the marker appears.
 const UPDATE_SETTLE: Duration = Duration::from_secs(5);
+/// How long a switch to another version waits for a round in progress before stopping it.
+const SWITCH_LIMIT: Duration = Duration::from_secs(600);
+/// How often the number of transferred files is sent to the window.
+const COUNT_INTERVAL: Duration = Duration::from_secs(1);
 const UPDATE_RETRY: Duration = Duration::from_secs(3600);
 /// Attempts at a resolution before it is reported as failed, and the wait between them.
 const SLOW_ROUND: Duration = Duration::from_secs(2);
@@ -286,6 +290,11 @@ pub struct Service {
     window_open: Cell<bool>,
     update_installed: Cell<bool>,
     update_ready: Cell<bool>,
+    /// The installed version was started and hasn't asked for the state yet.
+    switch_started: Cell<bool>,
+    switch_timer: RefCell<Option<glib::SourceId>>,
+    /// `SWITCH_LIMIT` has passed: no rounds at all until the switch is over.
+    switch_now: Cell<bool>,
     update_tried: Cell<bool>,
     update_monitor: RefCell<Option<gio::FileMonitor>>,
     pub log: Rc<Log>,
@@ -361,6 +370,9 @@ impl Service {
                 window_open: Cell::new(true),
                 update_installed: Cell::new(false),
                 update_ready: Cell::new(false),
+                switch_started: Cell::new(false),
+                switch_timer: RefCell::default(),
+                switch_now: Cell::new(false),
                 update_tried: Cell::new(false),
                 update_monitor: RefCell::default(),
                 log,
@@ -547,6 +559,9 @@ impl Service {
             move |_, _, _| {
                 if let Some(s) = w1.upgrade() {
                     s.window_open.set(true);
+                    if !s.switching() && !s.frozen.get() {
+                        s.end_switch();
+                    }
                 }
             },
             move |_, _| {
@@ -639,9 +654,56 @@ impl Service {
         rx.await.map_err(|_| "not handed over".to_string())
     }
 
+    /// Whether another version is waiting for this one to finish.
+    fn switching(&self) -> bool {
+        self.switch_started.get() || !self.takers.borrow().is_empty() || (self.update_ready.get() && !self.window_open.get() && !self.update_tried.get())
+    }
+
+    fn arm_switch_limit(&self) {
+        if self.switch_timer.borrow().is_some() || self.switch_now.get() {
+            return;
+        }
+        let me = self.me();
+        *self.switch_timer.borrow_mut() = Some(glib::timeout_add_local_once(SWITCH_LIMIT, move || {
+            me.switch_timer.borrow_mut().take();
+            if !me.switching() || me.frozen.get() {
+                return;
+            }
+            me.log.info("stopping the current sync to switch versions; the new version continues it");
+            me.switch_now.set(true);
+            for c in me.conns.borrow().values() {
+                {
+                    let mut p = c.pending.borrow_mut();
+                    p.any = true;
+                    p.full = true;
+                }
+                c.waiters.borrow_mut().clear();
+                if let Some(a) = c.abort.borrow_mut().take() {
+                    a.abort();
+                }
+            }
+            me.settle();
+        }));
+    }
+
+    /// Syncs again after a switch that didn't happen or no longer has to.
+    fn end_switch(&self) {
+        if let Some(t) = self.switch_timer.borrow_mut().take() {
+            t.remove();
+        }
+        self.switch_now.set(false);
+        self.kick_all();
+    }
+
     /// Hands over, or switches to an installed update, if this is a safe moment.
     fn settle(&self) {
-        if self.busy.get() > 0 || self.frozen.get() {
+        if self.frozen.get() {
+            return;
+        }
+        if self.busy.get() > 0 {
+            if self.switching() {
+                self.arm_switch_limit();
+            }
             return;
         }
         let taker = self.takers.borrow_mut().pop();
@@ -655,10 +717,16 @@ impl Service {
         }
         if self.update_ready.get() && !self.window_open.get() && !self.update_tried.replace(true) {
             self.log.info("starting the installed version");
+            self.switch_started.set(true);
             let me = self.me();
             glib::spawn_future_local(async move {
                 if let Err(e) = handover::spawn_installed(&me.bus).await {
                     me.log.info(format!("couldn't start the installed version: {e}"));
+                }
+                glib::timeout_future(HANDOVER_TIMEOUT).await;
+                me.switch_started.set(false);
+                if !me.switching() && !me.frozen.get() {
+                    me.end_switch();
                 }
                 glib::timeout_future(UPDATE_RETRY).await;
                 me.update_tried.set(false);
@@ -671,6 +739,7 @@ impl Service {
     fn thaw(&self) {
         self.log.info("the other version didn't take over; carrying on");
         self.frozen.set(false);
+        self.end_switch();
         if self.client.borrow().is_none() {
             self.restart();
         } else {
@@ -1349,6 +1418,10 @@ impl Service {
         if self.frozen.get() || c.running.get() || !c.pending.borrow().any {
             return;
         }
+        if self.switch_now.get() || (self.switching() && c.waiters.borrow().is_empty()) {
+            self.settle();
+            return;
+        }
         if let Some(why) = self.hold_reason().filter(|why| !c.pending.borrow().force || why == "offline") {
             self.log.debug(format!("[{}] held: {why}", c.cfg.name));
             self.emit_status();
@@ -1369,11 +1442,30 @@ impl Service {
                 }
             });
         }
+        {
+            let (s, w) = (Rc::downgrade(&self), Rc::downgrade(&c));
+            let shown = Cell::new(None::<std::time::Instant>);
+            c.engine.set_count_handler(move |up, down, done| {
+                let (Some(s), Some(c)) = (s.upgrade(), w.upgrade()) else { return };
+                {
+                    let mut st = c.status.borrow_mut();
+                    (st.to_upload, st.to_download, st.transferred) = (up, down, done);
+                }
+                if shown.get().is_none_or(|t| t.elapsed() >= COUNT_INTERVAL) {
+                    shown.set(Some(std::time::Instant::now()));
+                    s.emit_status();
+                }
+            });
+        }
         self.emit_status();
         let (round, abort) = abortable(c.engine.round(&opts));
         *c.abort.borrow_mut() = Some(abort);
         let result = round.await;
         c.running.set(false);
+        {
+            let mut st = c.status.borrow_mut();
+            (st.to_upload, st.to_download, st.transferred) = (0, 0, 0);
+        }
         let Ok(result) = result else { return };
         if generation != self.generation.get() {
             return;
@@ -1857,7 +1949,7 @@ impl Service {
                 Ok(c) => c,
                 Err(e) => break Err(e),
             };
-            if self.hold_reason().is_some_and(|why| !force || why == "offline") {
+            if self.switch_now.get() || self.hold_reason().is_some_and(|why| !force || why == "offline") {
                 let mut p = c.pending.borrow_mut();
                 p.any = true;
                 p.dirty.extend(dirty.iter().cloned());

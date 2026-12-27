@@ -34,6 +34,13 @@ pub struct ConnStatus {
     /// The round has finished scanning and is changing files.
     #[serde(default)]
     pub changing: bool,
+    /// Files this round uploads and downloads, and how many of them are done.
+    #[serde(default)]
+    pub to_upload: u64,
+    #[serde(default)]
+    pub to_download: u64,
+    #[serde(default)]
+    pub transferred: u64,
     pub last_sync: Option<i64>,
     pub last_error: Option<String>,
     pub errors: Vec<(String, String)>,

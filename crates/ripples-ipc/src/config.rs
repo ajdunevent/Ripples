@@ -70,6 +70,7 @@ pub const DEFAULT_EXCLUDE_PATTERNS: &[(&str, bool)] = &[
     ("cache2/", false),
     ("Code Cache/", false),
     ("GPUCache/", false),
+    (".flatpak-builder/", false),
 ];
 
 pub const MB: u64 = 1_000_000;

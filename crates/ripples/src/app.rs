@@ -92,6 +92,18 @@ pub fn present(app: &adw::Application, issues: bool) {
         }
     };
     ui.window.present();
+    if let Some(surface) = ui.window.surface() {
+        let w = Rc::downgrade(&ui);
+        surface.connect_layout(move |_, _, _| {
+            let w = w.clone();
+            // The widgets get their sizes after this signal.
+            glib::idle_add_local_once(move || {
+                if let Some(ui) = w.upgrade() {
+                    ui.session.check_title_room(&ui);
+                }
+            });
+        });
+    }
     if issues {
         let ui = ui.clone();
         spawn(async move { crate::issues::show(&ui).await });

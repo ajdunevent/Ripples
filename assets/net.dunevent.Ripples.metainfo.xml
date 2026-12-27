@@ -73,6 +73,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.2" date="2026-12-26">
+      <description>
+        <ul>
+          <li>While syncing, the status names the connections and shows how many files are left to upload or download</li>
+          <li>Small files stay listed under "Active file transfers" until the server has confirmed them</li>
+          <li>After an update, the new version takes over within about 10 minutes, even during a long sync, and continues it</li>
+          <li>Flatpak build folders (.flatpak-builder) are ignored by default</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.1" date="2026-12-26">
       <description>
         <ul>

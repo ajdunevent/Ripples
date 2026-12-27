@@ -24,6 +24,10 @@ pub struct Page {
     /// One connection shows as a plain row; more than one as an expander with a row each.
     status_row: adw::ActionRow,
     status_expander: adw::ExpanderRow,
+    /// Width the title was last chosen for.
+    title_room: Cell<i32>,
+    /// Transfers changed since they were last drawn.
+    redraw_due: Cell<bool>,
     buttons: gtk::Box,
     connection_rows: RefCell<Vec<adw::ActionRow>>,
     sync_button: gtk::Button,
@@ -39,6 +43,8 @@ pub struct Page {
     log_len: Cell<usize>,
 }
 
+const TRANSFERS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
 fn hms(unix: i64) -> String {
     glib::DateTime::from_unix_local(unix).and_then(|t| t.format("%H:%M:%S")).map(|s| s.to_string()).unwrap_or_default()
 }
@@ -47,8 +53,8 @@ fn last_checked(conns: &[ConnStatus]) -> Option<String> {
     conns.iter().filter_map(|c| c.last_sync).max().map(|t| format!("Last checked {}", hms(t)))
 }
 
-/// Title and subtitle for the overall status.
-fn overall(s: &Status, transfers: &BTreeMap<String, Transfer>) -> (String, String) {
+/// Title and subtitle for the overall status; `fits` tells whether a title fits on one line.
+fn overall(s: &Status, transfers: &BTreeMap<String, Transfer>, fits: impl Fn(&str) -> bool) -> (String, String) {
     let reason = s.reason.as_deref();
     match s.state.as_str() {
         "no-account" => ("No account selected".into(), "Add one from the Connections tab.".into()),
@@ -64,41 +70,71 @@ fn overall(s: &Status, transfers: &BTreeMap<String, Transfer>) -> (String, Strin
         "offline" | "held" => ("Disconnected".into(), String::new()),
         "syncing" => {
             let busy: Vec<&ConnStatus> = s.connections.iter().filter(|c| c.syncing).collect();
-            let sub = match busy.as_slice() {
-                [c] => format!("{}: {}", c.name, activity(c, transfers)),
-                many => combined_activity(many, transfers),
-            };
-            ("Syncing\u{2026}".into(), sub)
+            let shown = foremost(&busy);
+            (syncing_title(&shown, fits), combined_activity(&shown, transfers))
         }
         _ => ("Idle".into(), last_checked(&s.connections).unwrap_or_default()),
     }
 }
 
-fn connections(n: usize) -> String {
-    format!("{n} connection{}", if n == 1 { "" } else { "s" })
+/// The connections transferring files if there are any, else those changing something, else all.
+fn foremost<'a>(busy: &[&'a ConnStatus]) -> Vec<&'a ConnStatus> {
+    let transferring: Vec<_> = busy.iter().copied().filter(|c| c.to_upload + c.to_download > c.transferred).collect();
+    let changing: Vec<_> = busy.iter().copied().filter(|c| c.changing).collect();
+    [transferring, changing, busy.to_vec()].into_iter().find(|v| !v.is_empty()).unwrap_or_default()
 }
 
-/// Busy connections grouped by what they're doing.
-fn combined_activity(busy: &[&ConnStatus], transfers: &BTreeMap<String, Transfer>) -> String {
-    let counts: Vec<usize> = busy.iter().map(|c| transfers.values().filter(|t| t.connection == c.id).count()).collect();
-    let moving = counts.iter().filter(|n| **n > 0).count();
-    let total: usize = counts.iter().sum();
-    let applying = busy.iter().zip(&counts).filter(|(c, n)| **n == 0 && c.changing).count();
-    let scanning = busy.len() - moving - applying;
-    let mut parts = Vec::new();
-    if moving > 0 {
-        parts.push(format!("{}: {total} transfer{}", connections(moving), if total == 1 { "" } else { "s" }));
+/// Names the connections, or counts them if several names don't fit.
+fn syncing_title(shown: &[&ConnStatus], fits: impl Fn(&str) -> bool) -> String {
+    if shown.is_empty() {
+        return "Syncing\u{2026}".into();
     }
-    if applying > 0 {
-        parts.push(format!("{}: applying changes\u{2026}", connections(applying)));
+    let names: Vec<String> = shown.iter().map(|c| c.name.clone()).collect();
+    let title = format!("Syncing {}\u{2026}", crate::util::list(&names));
+    if names.len() > 1 && !fits(&title) { format!("Syncing {} connections\u{2026}", names.len()) } else { title }
+}
+
+fn combined_activity(shown: &[&ConnStatus], transfers: &BTreeMap<String, Transfer>) -> String {
+    match shown {
+        [] => String::new(),
+        [c] => activity(c, transfers),
+        [first, ..] => {
+            let sum = |f: fn(&ConnStatus) -> u64| shown.iter().map(|c| f(c)).sum();
+            file_count(sum(|c| c.to_upload), sum(|c| c.to_download), sum(|c| c.transferred)).unwrap_or_else(|| if first.changing { "Applying changes\u{2026}".into() } else { "Scanning\u{2026}".into() })
+        }
     }
-    if scanning > 0 {
-        parts.push(format!("{}: scanning\u{2026}", connections(scanning)));
+}
+
+/// The label an `AdwActionRow` or `AdwExpanderRow` shows its title in.
+fn title_label(row: &gtk::Widget) -> Option<gtk::Label> {
+    let mut child = row.first_child();
+    while let Some(w) = child {
+        if let Some(l) = w.downcast_ref::<gtk::Label>().filter(|l| l.has_css_class("title")) {
+            return Some(l.clone());
+        }
+        if let Some(l) = title_label(&w) {
+            return Some(l);
+        }
+        child = w.next_sibling();
     }
-    parts.join("; ")
+    None
+}
+
+/// "Uploading 1,204 of 5,000", when there is more than one.
+fn file_count(up: u64, down: u64, done: u64) -> Option<String> {
+    let total = up + down;
+    let verb = match (up, down) {
+        (_, 0) => "Uploading",
+        (0, _) => "Downloading",
+        _ => "Transferring",
+    };
+    (total > 1 && done < total).then(|| format!("{verb} {} of {}", crate::util::grouped(done), crate::util::grouped(total)))
 }
 
 fn activity(c: &ConnStatus, transfers: &BTreeMap<String, Transfer>) -> String {
+    if let Some(n) = file_count(c.to_upload, c.to_download, c.transferred) {
+        return n;
+    }
     let mine: Vec<&Transfer> = transfers.values().filter(|t| t.connection == c.id).collect();
     match mine.as_slice() {
         [] if c.changing => "Applying changes\u{2026}".into(),
@@ -246,6 +282,8 @@ impl Page {
             widget,
             status_row,
             status_expander,
+            title_room: Cell::new(0),
+            redraw_due: Cell::new(false),
             buttons,
             connection_rows: RefCell::default(),
             not_synced_button,
@@ -263,6 +301,14 @@ impl Page {
         page
     }
 
+    /// Chooses the title again if the row's width changed since.
+    pub fn check_title_room(&self, ui: &Ui) {
+        let row: &gtk::Widget = if self.status_expander.is_visible() { self.status_expander.upcast_ref() } else { self.status_row.upcast_ref() };
+        if title_label(row).is_some_and(|l| l.width() != self.title_room.get()) {
+            self.refresh(ui);
+        }
+    }
+
     fn set_issues(&self, has: bool) {
         self.issues_row.set_activatable(has);
         self.issues_icon.set_icon_name(Some(if has { "dialog-warning-symbolic" } else { "object-select-symbolic" }));
@@ -272,8 +318,15 @@ impl Page {
     pub fn refresh(&self, ui: &Ui) {
         let s = ui.status.borrow();
         let transfers = self.transfers.borrow();
-        let (title, subtitle) = overall(&s, &transfers);
         let many = s.connections.len() > 1;
+        let title_label = title_label(if many { self.status_expander.upcast_ref() } else { self.status_row.upcast_ref() });
+        let room = title_label.as_ref().map_or(0, |l| l.width());
+        let fits = |t: &str| title_label.as_ref().is_some_and(|l| l.create_pango_layout(Some(t)).pixel_size().0 <= room);
+        let (title, subtitle) = overall(&s, &transfers, fits);
+        self.title_room.set(room);
+        let lines = if s.state == "syncing" { 1 } else { 0 };
+        self.status_row.set_title_lines(lines);
+        self.status_expander.set_title_lines(lines);
         // The buttons follow whichever row is showing.
         if many != self.status_expander.is_visible() {
             if many {
@@ -334,7 +387,9 @@ impl Page {
         self.transfers_row.set_subtitle(&if t.is_empty() { "None".to_string() } else { t.len().to_string() });
         for x in t.values() {
             let dir = if x.upload { "Uploading" } else { "Downloading" };
-            let pct = if x.total == 0 { 0 } else { (x.done as f64 / x.total as f64 * 100.0).min(100.0) as u32 };
+            // Everything is sent, and the server hasn't confirmed it yet.
+            let sent = x.upload && x.done + 1 >= x.total;
+            let pct = if sent { 100 } else if x.total == 0 { 0 } else { (x.done as f64 / x.total as f64 * 100.0).min(100.0) as u32 };
             let sub = if pct >= 100 { format!("{dir} (Finalizing\u{2026})") } else { format!("{dir} ({pct}%)") };
             let row = adw::ActionRow::builder().title(format!("{}: {}", x.name, x.path)).subtitle(sub).use_markup(false).build();
             self.transfers_row.add_row(&row);
@@ -353,8 +408,15 @@ impl Page {
                 t.insert(key, Transfer { connection: conn.to_string(), name, path: path.to_string(), upload, done, total });
             }
         }
-        self.render_transfers();
-        self.refresh(ui);
+        if self.redraw_due.replace(true) {
+            return;
+        }
+        let me = ui.me();
+        glib::timeout_add_local_once(TRANSFERS_INTERVAL, move || {
+            me.session.redraw_due.set(false);
+            me.session.render_transfers();
+            me.session.refresh(&me);
+        });
     }
 
     pub async fn load_log(&self, ui: &Ui) {
@@ -438,4 +500,32 @@ pub fn about(parent: &impl IsA<gtk::Widget>) {
     about.add_link("Donate", "https://dunevent.net/donate");
     about.add_acknowledgement_section(None, &["Several design decisions were informed by studying the Nextcloud desktop client's own open-source implementation."]);
     about.present(Some(parent));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn conn(name: &str, up: u64, down: u64, done: u64, changing: bool) -> ConnStatus {
+        ConnStatus { name: name.into(), syncing: true, changing, to_upload: up, to_download: down, transferred: done, ..Default::default() }
+    }
+
+    #[test]
+    fn title_and_activity_while_syncing() {
+        let line = |c: &[ConnStatus], fits: bool| {
+            let shown = foremost(&c.iter().collect::<Vec<_>>());
+            (syncing_title(&shown, |_| fits), combined_activity(&shown, &BTreeMap::new()))
+        };
+        let is = |got: (String, String), title: &str, sub: &str| assert_eq!((got.0.as_str(), got.1.as_str()), (title, sub));
+        let (a, b) = (conn("A", 1500, 0, 52, true), conn("B", 40, 0, 38, true));
+        let (applying, scanning) = (conn("C", 0, 0, 0, true), conn("D", 0, 0, 0, false));
+        is(line(&[a.clone(), b.clone()], true), "Syncing A and B\u{2026}", "Uploading 90 of 1,540");
+        is(line(&[a.clone(), b], false), "Syncing 2 connections\u{2026}", "Uploading 90 of 1,540");
+        is(line(&[a.clone(), conn("B", 40, 0, 40, true)], false), "Syncing A\u{2026}", "Uploading 52 of 1,500");
+        is(line(&[a.clone(), applying.clone(), scanning.clone()], true), "Syncing A\u{2026}", "Uploading 52 of 1,500");
+        is(line(&[conn("A", 0, 9, 1, true), conn("B", 0, 1, 0, true)], true), "Syncing A and B\u{2026}", "Downloading 1 of 10");
+        is(line(&[a, conn("B", 0, 3, 0, true)], true), "Syncing A and B\u{2026}", "Transferring 52 of 1,503");
+        is(line(&[applying, scanning.clone()], true), "Syncing C\u{2026}", "Applying changes\u{2026}");
+        is(line(&[scanning.clone(), scanning], true), "Syncing D and D\u{2026}", "Scanning\u{2026}");
+    }
 }

@@ -63,16 +63,18 @@ async fn status(bus: &gio::DBusConnection) -> Result<Status, String> {
 
 /// Waits for the running daemon to reach a safe moment and returns its state. An error means
 /// there is nothing to replace.
-pub async fn take(bus: &gio::DBusConnection) -> Result<State, String> {
+pub async fn take(bus: &gio::DBusConnection) -> Result<(State, String), String> {
     let s = status(bus).await?;
     if s.version == env!("CARGO_PKG_VERSION") && s.commit == ripples_ipc::flatpak_commit() {
         return Err("this version is already running".into());
     }
-    match call(bus, "HandOver", i32::MAX).await {
+    let version = s.version.clone();
+    let state = match call(bus, "HandOver", i32::MAX).await {
         Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
         Err(e) if e.matches(gio::DBusError::UnknownMethod) => take_from_old(bus, s).await,
         Err(e) => Err(e.to_string()),
-    }
+    };
+    state.map(|s| (s, version))
 }
 
 /// 0.2.3 and older have no `HandOver`; their status holds part of the state.
