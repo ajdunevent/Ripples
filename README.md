@@ -37,6 +37,11 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 - A cheap root-ETag check skips full crawls when nothing changed on the server where supported (Nextcloud and ownCloud)
 - Polling and full crawls as fallback and for WebDAV
 
+### Speed
+
+- Up to 12 small files or folders at once, adjusted automatically to how fast the server answers
+- Only folders that changed are checked on Nextcloud and ownCloud
+
 ### Correctness
 
 - Files that look changed on both sides are compared by content hash (XXH3)

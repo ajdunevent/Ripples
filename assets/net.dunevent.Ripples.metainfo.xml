@@ -73,6 +73,14 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.4.0" date="2026-12-28">
+      <description>
+        <ul>
+          <li>Syncing many small files or folders is much faster: Ripples now does up to 12 at once, and fewer when the server is slow to answer</li>
+          <li>Folders on the server are checked several at a time, so finding changes takes less time</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-12-26">
       <description>
         <ul>

@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use gio::prelude::*;
 
 use crate::activity;
 use crate::account::NamePolicy;
-use crate::dav::{self, path, DavClient, DavError, Precondition, RangeHash};
+use crate::dav::{self, pace::MAX as MAX_REQUESTS, path, DavClient, DavError, Mkcol, Precondition, RangeHash, RemoteEntry};
 use crate::exclude::{self, Rules, NO_SYNC_FILENAME, TEMP_FILE_PREFIX};
 use crate::journal::{ConflictKind, Journal, JournalError, Skip, SkipKind, UploadInfo};
 use crate::local::{self, LocalEntry};
@@ -177,6 +177,7 @@ pub struct Timing {
     pub finish: Duration,
     pub folders: usize,
     pub items: usize,
+    pub at_once: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +298,17 @@ struct Discovery {
     /// Directories whose subtree couldn't be examined.
     failed: Vec<(String, String)>,
     partials: HashMap<String, Vec<String>>,
+}
+
+/// Files up to this size count as small requests; see `Pace`.
+const SMALL_FILE: u64 = 1024 * 1024;
+
+fn by_depth(plan: Vec<Planned>) -> Vec<Vec<Planned>> {
+    let mut levels: BTreeMap<usize, Vec<Planned>> = BTreeMap::new();
+    for p in plan {
+        levels.entry(p.path.matches('/').count()).or_default().push(p);
+    }
+    levels.into_values().collect()
 }
 
 struct GoneDir {
@@ -538,6 +550,7 @@ impl Engine {
         report.written_fileids = std::mem::take(&mut *self.written.borrow_mut());
         self.learn_root_ids().await;
         report.timing.finish = t.elapsed();
+        report.timing.at_once = self.client.pace().limit();
         activity::set("between tracked steps");
         Ok(report)
     }
@@ -802,8 +815,18 @@ impl Engine {
 
         let mut d = Discovery::default();
         let mut stack = vec![(String::new(), local_side, remote_side)];
-        while let Some((dir, ls, rs)) = stack.pop() {
-            if let Err(e) = self.discover_dir(&dir, ls, rs, full, dirty, &mut d, &mut stack).await {
+        let mut listings = FuturesUnordered::new();
+        loop {
+            while listings.len() < MAX_REQUESTS {
+                let Some((dir, ls, rs)) = stack.pop() else { break };
+                listings.push(async move {
+                    let _slot = if rs == Side::Live { Some(self.client.pace().slot().await) } else { None };
+                    let listing = if rs == Side::Live { Some(self.client.list(&self.remote_path(&dir)).await) } else { None };
+                    (dir, ls, rs, listing)
+                });
+            }
+            let Some((dir, ls, rs, listing)) = listings.next().await else { break };
+            if let Err(e) = self.discover_dir(&dir, ls, rs, listing, full, dirty, &mut d, &mut stack).await {
                 d.failed.push((dir, e.to_string()));
             }
         }
@@ -817,6 +840,7 @@ impl Engine {
         dir: &str,
         ls: Side,
         rs: Side,
+        listing: Option<Result<Vec<RemoteEntry>, DavError>>,
         full: bool,
         dirty: &HashSet<String>,
         d: &mut Discovery,
@@ -852,8 +876,12 @@ impl Engine {
         if rs == Side::Live {
             d.live_remote.insert(dir.to_string());
         }
+        let listing = match listing {
+            None if rs == Side::Live => Some(self.client.list(&self.remote_path(dir)).await),
+            l => l,
+        };
         match rs {
-            Side::Live => match self.client.list(&self.remote_path(dir)).await {
+            Side::Live => match listing.expect("listed above") {
                 Ok(entries) => {
                     let mut no_sync_present = false;
                     for e in &entries {
@@ -1378,11 +1406,13 @@ impl Engine {
 
         let mut transfers = Vec::new();
         let mut deletes = Vec::new();
+        let mut new_dirs = Vec::new();
         for p in plan {
             activity::set(format!("{} {}", format!("{:?}", p.decision).split('(').next().unwrap_or_default(), p.path));
             let item = by_path[p.path.as_str()];
             match &p.decision {
-                Decision::MkdirRemote | Decision::MkdirLocal | Decision::Record => {
+                Decision::MkdirRemote => new_dirs.push(p),
+                Decision::MkdirLocal | Decision::Record => {
                     if failed.iter().any(|f| under_or_at(&p.path, f)) {
                         continue;
                     }
@@ -1390,10 +1420,6 @@ impl Engine {
                         Ok(()) => {
                             let mut r = report_cell.borrow_mut();
                             match p.decision {
-                                Decision::MkdirRemote => {
-                                    r.remote_mkdirs += 1;
-                                    r.done.push((Done::CreatedRemote, p.path.clone()));
-                                }
                                 Decision::MkdirLocal => {
                                     r.local_mkdirs += 1;
                                     r.done.push((Done::CreatedLocal, p.path.clone()));
@@ -1431,6 +1457,35 @@ impl Engine {
             }
         }
 
+        // Parents first.
+        for level in by_depth(new_dirs) {
+            let failed_dirs = RefCell::new(Vec::new());
+            stream::iter(level)
+                .for_each_concurrent(MAX_REQUESTS, |p| {
+                    let (failed, failed_dirs, report_cell) = (&failed, &failed_dirs, &report_cell);
+                    let item = by_path[p.path.as_str()];
+                    async move {
+                        if failed.iter().any(|f| under_or_at(&p.path, f)) {
+                            return;
+                        }
+                        let _slot = self.client.pace().slot().await;
+                        activity::set(format!("creating {}", p.path));
+                        match self.make_dir(item, &p.decision).await {
+                            Ok(()) => {
+                                let mut r = report_cell.borrow_mut();
+                                r.remote_mkdirs += 1;
+                                r.done.push((Done::CreatedRemote, p.path));
+                            }
+                            Err(e) => failed_dirs.borrow_mut().push((p.path, e.to_string())),
+                        }
+                    }
+                })
+                .await;
+            for (p, e) in failed_dirs.into_inner() {
+                fail(&p, e, &mut failed);
+            }
+        }
+
         let blocked = failed.clone();
         let failed_cell = RefCell::new(failed);
         let uploads = transfers.iter().filter(|p| matches!(p.decision, Decision::Upload(_))).count() as u64;
@@ -1443,57 +1498,120 @@ impl Engine {
             }
         };
         count();
-        stream::iter(transfers)
-            .for_each_concurrent(self.tuning.parallel_transfers.max(1), |p| {
-                let item = by_path[p.path.as_str()];
-                let blocked = &blocked;
-                let report_cell = &report_cell;
-                let failed_cell = &failed_cell;
-                let (count, finished) = (&count, &finished);
-                async move {
-                    if blocked.iter().any(|f| under_or_at(&p.path, f)) {
-                        return;
-                    }
-                    let r = match &p.decision {
-                        Decision::Upload(cond) => self.upload(item, cond).await.map(|_| {
-                            self.held_back.borrow_mut().remove(&p.path);
-                            let _ = self.journal.record_upload(&crate::churn::key(&p.path), now_unix());
-                            let mut rc = report_cell.borrow_mut();
-                            rc.uploads += 1;
-                            rc.done.push((Done::Uploaded, p.path.clone()));
-                        }),
-                        Decision::Download => self.download(item, d).await.map(|_| {
-                            let mut rc = report_cell.borrow_mut();
-                            rc.downloads += 1;
-                            rc.done.push((Done::Downloaded, p.path.clone()));
-                        }),
-                        Decision::Compare { conflict } => {
-                            let was = self.journal.conflict(&p.path).ok().flatten().is_some();
-                            match self.compare(item).await {
-                                Ok(true) => {
-                                    let mut rc = report_cell.borrow_mut();
-                                    rc.recorded += 1;
-                                    if was {
-                                        rc.resolved_conflicts.push(p.path.clone());
+        let small = |p: &Planned| {
+            let i = by_path[p.path.as_str()];
+            let size = if p.decision == Decision::Download { i.remote.as_ref().map(|r| r.size) } else { i.local.as_ref().map(|l| l.size) };
+            size.is_some_and(|s| s <= SMALL_FILE)
+        };
+        let (small, large): (Vec<_>, Vec<_>) = transfers.into_iter().partition(small);
+        for (is_small, at_once, part) in [(true, MAX_REQUESTS, small), (false, self.tuning.parallel_transfers, large)] {
+            stream::iter(part)
+                .for_each_concurrent(at_once.max(1), |p| {
+                    let item = by_path[p.path.as_str()];
+                    let blocked = &blocked;
+                    let report_cell = &report_cell;
+                    let failed_cell = &failed_cell;
+                    let (count, finished) = (&count, &finished);
+                    async move {
+                        if blocked.iter().any(|f| under_or_at(&p.path, f)) {
+                            return;
+                        }
+                        let _slot = if is_small { Some(self.client.pace().slot().await) } else { None };
+                        let r = match &p.decision {
+                            Decision::Upload(cond) => self.upload(item, cond).await.map(|_| {
+                                self.held_back.borrow_mut().remove(&p.path);
+                                let _ = self.journal.record_upload(&crate::churn::key(&p.path), now_unix());
+                                let mut rc = report_cell.borrow_mut();
+                                rc.uploads += 1;
+                                rc.done.push((Done::Uploaded, p.path.clone()));
+                            }),
+                            Decision::Download => self.download(item, d).await.map(|_| {
+                                let mut rc = report_cell.borrow_mut();
+                                rc.downloads += 1;
+                                rc.done.push((Done::Downloaded, p.path.clone()));
+                            }),
+                            Decision::Compare { conflict } => {
+                                let was = self.journal.conflict(&p.path).ok().flatten().is_some();
+                                match self.compare(item).await {
+                                    Ok(true) => {
+                                        let mut rc = report_cell.borrow_mut();
+                                        rc.recorded += 1;
+                                        if was {
+                                            rc.resolved_conflicts.push(p.path.clone());
+                                        }
+                                        Ok(())
                                     }
-                                    Ok(())
+                                    Ok(false) if was => Ok(()),
+                                    Ok(false) => self.journal.add_conflict(&p.path, *conflict, now_unix()).map_err(RoundError::from).map(|_| {
+                                        report_cell.borrow_mut().new_conflicts.push(p.path.clone());
+                                    }),
+                                    Err(e) => Err(e),
                                 }
-                                Ok(false) if was => Ok(()),
-                                Ok(false) => self.journal.add_conflict(&p.path, *conflict, now_unix()).map_err(RoundError::from).map(|_| {
-                                    report_cell.borrow_mut().new_conflicts.push(p.path.clone());
-                                }),
-                                Err(e) => Err(e),
+                            }
+                            _ => unreachable!(),
+                        };
+                        match r {
+                            Ok(()) => {}
+                            Err(RoundError::Changed) => {
+                                let mut rc = report_cell.borrow_mut();
+                                rc.retry_in(Duration::from_secs(1));
+                                rc.dirty_again.insert(path::parent(&p.path).to_string());
+                                rc.deferred.push(p.path.clone());
+                                failed_cell.borrow_mut().push(p.path.clone());
+                            }
+                            Err(e) => {
+                                report_cell.borrow_mut().errors.push((p.path.clone(), e.to_string()));
+                                failed_cell.borrow_mut().push(p.path.clone());
                             }
                         }
-                        _ => unreachable!(),
+                        if !matches!(p.decision, Decision::Compare { .. }) {
+                            finished.set(finished.get() + 1);
+                            count();
+                        }
+                    }
+                })
+                .await;
+        }
+        // Contents before the folders holding them. Local ones go one at a time, for the trash.
+        for level in by_depth(deletes).into_iter().rev() {
+            let (remote, local): (Vec<_>, Vec<_>) = level.into_iter().partition(|p| p.decision == Decision::DeleteRemote);
+            for (at_once, part) in [(MAX_REQUESTS, remote), (1, local)] {
+                stream::iter(part).for_each_concurrent(at_once, |p| {
+                    let (by_path, report_cell, failed_cell) = (&by_path, &report_cell, &failed_cell);
+                    async move {
+                    let item = by_path[p.path.as_str()];
+                    let files = self.journal.subtree(&p.path).map(|rows| rows.iter().filter(|r| !r.is_dir()).count() as u32).unwrap_or(0);
+                    let r = match p.decision {
+                        Decision::DeleteRemote => {
+                            let _slot = self.client.pace().slot().await;
+                            self.delete_remote(item).await
+                        }
+                        Decision::DeleteSynced => self.delete_synced(&p.path, d, by_path, report_cell).await,
+                        _ => self.delete_local(item).await,
                     };
                     match r {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            let mut rc = report_cell.borrow_mut();
+                            let dir = item.base.as_ref().is_some_and(|b| b.is_dir());
+                            if p.decision == Decision::DeleteSynced {
+                                // Counted item by item.
+                            } else if p.decision == Decision::DeleteRemote {
+                                rc.remote_deletes += 1;
+                                rc.remote_deleted_files += files;
+                                rc.done.push((Done::DeletedRemote { dir }, p.path.clone()));
+                            } else {
+                                rc.local_deletes += 1;
+                                rc.local_deleted_files += files;
+                                rc.done.push((Done::DeletedLocal { dir }, p.path.clone()));
+                            }
+                            drop(rc);
+                            self.missing_seen.borrow_mut().remove(&p.path);
+                        }
                         Err(RoundError::Changed) => {
                             let mut rc = report_cell.borrow_mut();
-                            rc.retry_in(Duration::from_secs(1));
                             rc.dirty_again.insert(path::parent(&p.path).to_string());
                             rc.deferred.push(p.path.clone());
+                            drop(rc);
                             failed_cell.borrow_mut().push(p.path.clone());
                         }
                         Err(e) => {
@@ -1501,55 +1619,11 @@ impl Engine {
                             failed_cell.borrow_mut().push(p.path.clone());
                         }
                     }
-                    if !matches!(p.decision, Decision::Compare { .. }) {
-                        finished.set(finished.get() + 1);
-                        count();
                     }
-                }
-            })
-            .await;
-        let mut failed = failed_cell.into_inner();
-
-        deletes.sort_by_key(|p| std::cmp::Reverse(p.path.matches('/').count()));
-        for p in deletes {
-            let item = by_path[p.path.as_str()];
-            let files = self.journal.subtree(&p.path).map(|rows| rows.iter().filter(|r| !r.is_dir()).count() as u32).unwrap_or(0);
-            let r = match p.decision {
-                Decision::DeleteRemote => self.delete_remote(item).await,
-                Decision::DeleteSynced => self.delete_synced(&p.path, d, &by_path, &report_cell).await,
-                _ => self.delete_local(item).await,
-            };
-            match r {
-                Ok(()) => {
-                    let mut rc = report_cell.borrow_mut();
-                    let dir = item.base.as_ref().is_some_and(|b| b.is_dir());
-                    if p.decision == Decision::DeleteSynced {
-                        // Counted item by item.
-                    } else if p.decision == Decision::DeleteRemote {
-                        rc.remote_deletes += 1;
-                        rc.remote_deleted_files += files;
-                        rc.done.push((Done::DeletedRemote { dir }, p.path.clone()));
-                    } else {
-                        rc.local_deletes += 1;
-                        rc.local_deleted_files += files;
-                        rc.done.push((Done::DeletedLocal { dir }, p.path.clone()));
-                    }
-                    drop(rc);
-                    self.missing_seen.borrow_mut().remove(&p.path);
-                }
-                Err(RoundError::Changed) => {
-                    let mut rc = report_cell.borrow_mut();
-                    rc.dirty_again.insert(path::parent(&p.path).to_string());
-                    rc.deferred.push(p.path.clone());
-                    drop(rc);
-                    failed.push(p.path.clone());
-                }
-                Err(e) => {
-                    report_cell.borrow_mut().errors.push((p.path.clone(), e.to_string()));
-                    failed.push(p.path.clone());
-                }
+                }).await;
             }
         }
+        let failed = failed_cell.into_inner();
         *report = report_cell.into_inner();
         failed
     }
@@ -1572,10 +1646,13 @@ impl Engine {
         };
         let remote = match decision {
             Decision::MkdirRemote => {
-                self.client.mkcol(&self.remote_path(&item.path)).await?;
-                match self.client.stat(&self.remote_path(&item.path)).await? {
-                    Some(r) if r.is_dir => RemoteState::from(&r),
-                    _ => return Err(RoundError::Changed),
+                match self.client.mkcol(&self.remote_path(&item.path)).await? {
+                    // The next listing fills in the rest.
+                    Mkcol::Created(Some(id)) => RemoteState { is_dir: true, etag: None, fileid: Some(id), size: 0, mtime: None, permissions: None },
+                    _ => match self.client.stat(&self.remote_path(&item.path)).await? {
+                        Some(r) if r.is_dir => RemoteState::from(&r),
+                        _ => return Err(RoundError::Changed),
+                    },
                 }
             }
             _ => item.remote.clone().ok_or_else(|| RoundError::Changed)?,

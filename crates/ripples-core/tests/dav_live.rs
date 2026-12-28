@@ -41,7 +41,7 @@ async fn run(url: String, user: String, pass: String, uploads: Option<String>) {
     let dir = format!("{base}/run-{}-{}", std::process::id(), glib::real_time());
     let p = |n: &str| format!("{dir}/{n}");
 
-    assert_eq!(c.mkcol(&dir).await.unwrap(), Mkcol::Created);
+    assert!(matches!(c.mkcol(&dir).await.unwrap(), Mkcol::Created(_)));
     assert_eq!(c.mkcol(&dir).await.unwrap(), Mkcol::Exists);
     let l = c.list(&dir).await.unwrap();
     assert_eq!(l.len(), 1, "{l:?}");

@@ -1,7 +1,9 @@
+pub mod pace;
 pub mod path;
 mod rate;
 mod xml;
 
+use pace::Pace;
 pub use rate::RateLimit;
 
 use std::cell::Cell;
@@ -141,8 +143,12 @@ pub enum RangeHash {
     RangeIgnored,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mkcol { Created, Exists }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mkcol {
+    /// With the new folder's file id, if the server told it.
+    Created(Option<String>),
+    Exists,
+}
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 const READ_BUF: usize = 64 * 1024;
@@ -212,13 +218,15 @@ pub struct DavClient {
     uploads_url: Option<String>,
     auth: Zeroizing<String>,
     limit: RateLimit,
+    pace: Rc<Pace>,
     peer: std::cell::Cell<Option<std::net::IpAddr>>,
 }
 
 impl DavClient {
     pub fn new(ep: Endpoint) -> Self {
         let session = soup::Session::builder()
-            .max_conns_per_host(8)
+            .max_conns(2 * pace::MAX as i32)
+            .max_conns_per_host(pace::MAX as i32 + 4)
             .user_agent(concat!("Mozilla/5.0 (Linux) Ripples/", env!("CARGO_PKG_VERSION")))
             .build();
         // Socket I/O timeout; bounds stalled connections.
@@ -229,6 +237,7 @@ impl DavClient {
         ));
         let files_url = ep.files_url.trim_end_matches('/').to_string();
         let files_root = path::decode(path::url_path(&files_url)).trim_end_matches('/').to_string();
+        let pace = Pace::of_server(&files_url);
         Self {
             session,
             files_url,
@@ -236,11 +245,14 @@ impl DavClient {
             uploads_url: ep.uploads_url.map(|u| u.trim_end_matches('/').to_string()),
             auth,
             limit: RateLimit::default(),
+            pace,
             peer: Default::default(),
         }
     }
 
     pub fn rate_limit(&self) -> &RateLimit { &self.limit }
+
+    pub fn pace(&self) -> &Rc<Pace> { &self.pace }
 
     async fn read_chunk(&self, s: &gio::InputStream, method: &'static str, rel: &str) -> Result<glib::Bytes, DavError> {
         let b = s.read_bytes_future(READ_BUF, glib::Priority::DEFAULT).await.map_err(|error| {
@@ -264,11 +276,24 @@ impl DavClient {
     }
 
     async fn send(&self, m: &soup::Message, method: &'static str, rel: &str) -> Result<gio::InputStream, DavError> {
+        m.add_flags(soup::MessageFlags::COLLECT_METRICS);
+        let sent = Instant::now();
         let s = self.session.send_future(m, glib::Priority::DEFAULT).await.map_err(|error| {
+            if error.matches(gio::IOErrorEnum::TimedOut) {
+                self.pace.overloaded();
+            }
             if is_cancelled(&error) { DavError::Cancelled } else { DavError::Transport { method, path: rel.to_string(), error } }
         })?;
         if let Some(ip) = m.remote_address().and_downcast::<gio::InetSocketAddress>().and_then(|a| a.address().to_string().parse().ok()) {
             self.peer.set(Some(ip));
+        }
+        if matches!(status(m), 429 | 503) {
+            self.pace.overloaded();
+        } else if let Some(mut t) = m.metrics() {
+            // Sending a larger body measures the network.
+            if t.request_body_size() <= 64 * 1024 && t.response_start() > t.request_start() && t.request_start() > 0 {
+                self.pace.answered(sent, Duration::from_micros(t.response_start() - t.request_start()));
+            }
         }
         Ok(s)
     }
@@ -319,7 +344,7 @@ impl DavClient {
     pub async fn mkcol(&self, rel: &str) -> Result<Mkcol, DavError> {
         let m = self.message("MKCOL", &path::collection_url(&self.files_url, rel));
         match self.exchange(&m, "MKCOL", rel, &[201]).await {
-            Ok(_) => Ok(Mkcol::Created),
+            Ok(_) => Ok(Mkcol::Created(m.response_headers().and_then(|h| h.one("OC-FileId")).map(|s| header_fileid(&s)))),
             Err(e) if e.status() == Some(405) => Ok(Mkcol::Exists),
             Err(e) => Err(e),
         }

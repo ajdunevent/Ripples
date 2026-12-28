@@ -1546,14 +1546,15 @@ impl Service {
                 self.log.detail_line(format!("[{name}] round without changes"));
             }
             self.log.detail(format!(
-                "took {:.1} s: examined {} and {} in {:.1} s, planned in {:.1} s, applied in {:.1} s, finished in {:.1} s",
+                "took {:.1} s: examined {} and {} in {:.1} s, planned in {:.1} s, applied in {:.1} s, finished in {:.1} s, up to {} requests at once",
                 total.as_secs_f64(),
                 count(t.folders, "folder", "folders"),
                 count(t.items, "item", "items"),
                 t.scan.as_secs_f64(),
                 t.plan.as_secs_f64(),
                 t.apply.as_secs_f64(),
-                t.finish.as_secs_f64()
+                t.finish.as_secs_f64(),
+                t.at_once
             ));
         }
         for m in &r.moves {
@@ -1872,7 +1873,7 @@ impl Service {
     pub async fn create_remote_folder(&self, rel: &str) -> Result<(), String> {
         let client = self.active_client()?;
         match client.mkcol(rel.trim_matches('/')).await.map_err(|e| e.to_string())? {
-            ripples_core::dav::Mkcol::Created => Ok(()),
+            ripples_core::dav::Mkcol::Created(_) => Ok(()),
             ripples_core::dav::Mkcol::Exists => Err("a folder with that name already exists".into()),
         }
     }
