@@ -38,7 +38,7 @@ impl RemoteState {
         if self.is_dir || other.is_dir {
             return self.is_dir == other.is_dir;
         }
-        self.etag.is_some() && self.etag == other.etag
+        matches!((&self.etag, &other.etag), (Some(a), Some(b)) if crate::dav::same_version(a, b))
     }
 
     /// Like `same_as`, but also true for a file uploaded again without an edit, which gets a new ETag.

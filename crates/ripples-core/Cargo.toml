@@ -15,3 +15,4 @@ zeroize.workspace = true
 rusqlite.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
+libc = "0.2"

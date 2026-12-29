@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use gio::prelude::*;
 
+use crate::access;
 use crate::activity;
 use crate::account::NamePolicy;
 use crate::dav::{self, pace::MAX as MAX_REQUESTS, path, DavClient, DavError, Mkcol, Precondition, RangeHash, RemoteEntry};
@@ -104,6 +105,15 @@ pub struct HeldDelete {
     pub excluded_total: u64,
     /// Set when `path` may not be deleted at all.
     pub away: Option<Away>,
+    pub stuck: Option<Stuck>,
+}
+
+/// Why an item deleted on the server is still here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stuck {
+    /// Only the trash refused it.
+    pub deletable: bool,
+    pub readable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +224,7 @@ pub enum RoundError {
     Changed,
     /// The chosen resolution can't be carried out because one side is read-only.
     ReadOnly(String),
+    NoTrash(String),
 }
 
 impl std::fmt::Display for RoundError {
@@ -225,6 +236,7 @@ impl std::fmt::Display for RoundError {
             RoundError::Remote(e) => write!(f, "{e}"),
             RoundError::Journal(e) => write!(f, "{e}"),
             RoundError::Local(e) => write!(f, "local I/O: {e}"),
+            RoundError::NoTrash(e) => write!(f, "couldn't be moved to the trash: {e}"),
             RoundError::Changed => write!(f, "changed during sync"),
             RoundError::ReadOnly(p) => write!(f, "{p} is read-only, so that choice isn't available"),
         }
@@ -300,6 +312,7 @@ struct Discovery {
     partials: HashMap<String, Vec<String>>,
 }
 
+const TRASH_RETRY: Duration = Duration::from_secs(3600);
 /// Files up to this size count as small requests; see `Pace`.
 const SMALL_FILE: u64 = 1024 * 1024;
 
@@ -364,6 +377,10 @@ pub struct Engine {
     root_ids: RefCell<Option<HashSet<String>>>,
     /// Conflicted files last compared in this state (local size and mtime, remote ETag).
     rechecked: RefCell<HashMap<String, SidesSeen>>,
+    /// Local deletes the trash refused, with the item's change time then.
+    trash_refused: RefCell<HashMap<String, (access::ChangeTime, Instant)>>,
+    /// Local deletes to carry out without the trash.
+    past_trash: RefCell<HashSet<String>>,
 }
 
 impl Engine {
@@ -386,6 +403,8 @@ impl Engine {
             written: RefCell::default(),
             root_ids: RefCell::default(),
             rechecked: RefCell::default(),
+            trash_refused: RefCell::default(),
+            past_trash: RefCell::default(),
             on_changes: RefCell::default(),
             on_transferred: RefCell::default(),
             progress: RefCell::default(),
@@ -461,7 +480,7 @@ impl Engine {
         for (p, why) in self.away.borrow().iter() {
             let files = self.journal.file_count(p)?;
             if files > 0 {
-                report.held_deletes.push(HeldDelete { path: p.clone(), is_dir: true, deleted_on: DeletedOn::Local, files, excluded: Vec::new(), excluded_total: 0, away: Some(*why) });
+                report.held_deletes.push(HeldDelete { path: p.clone(), is_dir: true, deleted_on: DeletedOn::Local, files, excluded: Vec::new(), excluded_total: 0, away: Some(*why), stuck: None });
             }
         }
         if self.away.borrow().contains_key("") {
@@ -689,7 +708,7 @@ impl Engine {
         let now = Instant::now();
         let settled = now.checked_sub(self.tuning.delete_settle).unwrap_or(now);
         self.missing_seen.borrow_mut().extend(held.iter().map(|h| (h.path.clone(), settled)));
-        self.holding.set(held.iter().any(|h| h.excluded_total == 0 && h.away.is_none()));
+        self.holding.set(held.iter().any(|h| h.excluded_total == 0 && h.away.is_none() && h.stuck.is_none()));
         *self.held.borrow_mut() = held;
     }
 
@@ -752,6 +771,10 @@ impl Engine {
             if h.away.is_some() {
                 let kind = if h.path.is_empty() { HeldGroupKind::Everything } else { HeldGroupKind::Path };
                 out.push(HeldGroup { kind, path: h.path.clone(), deleted_on: h.deleted_on, files: h.files, away: h.away, members: vec![h] });
+                continue;
+            }
+            if h.stuck.is_some() {
+                out.push(HeldGroup { kind: HeldGroupKind::Path, path: h.path.clone(), deleted_on: h.deleted_on, files: h.files, away: None, members: vec![h] });
                 continue;
             }
             by_parent.entry((path::parent(&h.path).to_string(), h.deleted_on == DeletedOn::Local)).or_default().push(h);
@@ -1189,6 +1212,27 @@ impl Engine {
         Ok(())
     }
 
+    /// Why the local delete `p` can't be carried out as usual, if so.
+    fn stuck(&self, p: &Planned) -> Result<Option<Stuck>, RoundError> {
+        let at = self.local_path(&p.path);
+        let readable = access::readable(&at, p.is_dir);
+        let mut removable = access::removable(&at, p.is_dir);
+        if removable && p.is_dir && !self.spec.borrow().trash_local_deletes {
+            removable = self.journal.subtree(&p.path)?.iter().filter(|r| r.is_dir()).map(|r| self.local_path(&r.path)).all(|d| !d.exists() || access::changeable(&d) || access::is_empty(&d));
+        }
+        if !removable {
+            return Ok(Some(Stuck { deletable: false, readable }));
+        }
+        let mut refused = self.trash_refused.borrow_mut();
+        let Some((was, when)) = refused.get(&p.path) else { return Ok(None) };
+        let same = access::changed_at(&at) == Some(*was);
+        if same && when.elapsed() < TRASH_RETRY && self.spec.borrow().trash_local_deletes {
+            return Ok(Some(Stuck { deletable: true, readable }));
+        }
+        refused.remove(&p.path);
+        Ok(None)
+    }
+
     /// Gated paths go to `deferred`; their directories are listed again next round.
     fn plan(&self, d: &Discovery, opts: &RoundOptions, report: &mut Report, deferred: &mut Vec<String>) -> Result<Vec<Planned>, RoundError> {
         let direction = self.spec.borrow().direction;
@@ -1361,6 +1405,27 @@ impl Engine {
             }
         }
         kept.retain(|p| !(p.decision.is_delete() && covered(&p.path, &opts.restore_deletes)));
+        let mut stuck_paths = HashSet::new();
+        for p in kept.iter().filter(|p| p.decision == Decision::DeleteLocal) {
+            let Some(stuck) = self.stuck(p)? else { continue };
+            if stuck.deletable && opts.approve_deletes.iter().any(|a| a.trim_matches('/') == p.path) {
+                self.past_trash.borrow_mut().insert(p.path.clone());
+                continue;
+            }
+            report.held_deletes.push(HeldDelete {
+                path: p.path.clone(),
+                is_dir: p.is_dir,
+                deleted_on: DeletedOn::Remote,
+                files: if p.is_dir { self.journal.file_count(&p.path)? } else { 1 },
+                excluded: Vec::new(),
+                excluded_total: 0,
+                away: None,
+                stuck: Some(stuck),
+            });
+            deferred.push(p.path.clone());
+            stuck_paths.insert(p.path.clone());
+        }
+        kept.retain(|p| !stuck_paths.contains(&p.path));
         let open: Vec<&Planned> = kept.iter().filter(|p| p.decision.is_delete() && !covered(&p.path, &approved)).collect();
         let open_files = open.iter().map(|p| if p.is_dir { self.journal.file_count(&p.path).unwrap_or(0) } else { 1 }).sum::<u64>();
         let total = self.journal.file_count("")?;
@@ -1377,6 +1442,7 @@ impl Engine {
                     excluded: excluded.iter().take(EXCLUDED_SHOWN).cloned().collect(),
                     excluded_total: excluded.len() as u64,
                     away: None,
+                    stuck: None,
                 });
                 deferred.push(p.path.clone());
             }
@@ -1607,8 +1673,11 @@ impl Engine {
                             drop(rc);
                             self.missing_seen.borrow_mut().remove(&p.path);
                         }
-                        Err(RoundError::Changed) => {
+                        Err(e @ (RoundError::Changed | RoundError::NoTrash(_))) => {
                             let mut rc = report_cell.borrow_mut();
+                            if matches!(e, RoundError::NoTrash(_)) {
+                                rc.notes.push((p.path.clone(), e.to_string()));
+                            }
                             rc.dirty_again.insert(path::parent(&p.path).to_string());
                             rc.deferred.push(p.path.clone());
                             drop(rc);
@@ -1921,16 +1990,39 @@ impl Engine {
         Ok(())
     }
 
+    async fn trash(&self, rel: &str, p: &Path, is_dir: bool) -> Result<(), RoundError> {
+        let file = gio::File::for_path(p);
+        let Err(first) = file.trash_future(glib::Priority::DEFAULT).await else { return Ok(()) };
+        if is_dir && access::is_empty(p) {
+            return Ok(std::fs::remove_dir(p)?);
+        }
+        // The trash portal only takes files that can be opened for writing.
+        let q = p.to_path_buf();
+        let why = match local::blocking(move || access::make_writable(&q, is_dir)).await {
+            Ok(true) => match file.trash_future(glib::Priority::DEFAULT).await {
+                Ok(()) => return Ok(()),
+                Err(e) => e.to_string(),
+            },
+            Ok(false) => first.to_string(),
+            Err(e) => format!("{first} ({e})"),
+        };
+        if let Some(t) = access::changed_at(p) {
+            self.trash_refused.borrow_mut().insert(rel.to_string(), (t, Instant::now()));
+        }
+        Err(RoundError::NoTrash(why))
+    }
+
     async fn delete_local(&self, item: &Item) -> Result<(), RoundError> {
         let p = self.local_path(&item.path);
         let l = item.local.as_ref().expect("local delete has a local side");
+        let trash = self.spec.borrow().trash_local_deletes && !self.past_trash.borrow_mut().remove(&item.path);
         if l.is_dir {
             let rows = self.journal.subtree(&item.path)?;
-            if self.spec.borrow().trash_local_deletes {
+            if trash {
                 if !self.subtree_unchanged(&rows)? {
                     return Err(RoundError::Changed);
                 }
-                gio::File::for_path(&p).trash_future(glib::Priority::DEFAULT).await.map_err(|e| std::io::Error::other(e.to_string()))?;
+                self.trash(&item.path, &p, true).await?;
             } else {
                 for r in rows.iter().rev() {
                     let rp = self.local_path(&r.path);
@@ -1961,8 +2053,8 @@ impl Engine {
                 }
                 _ => return Err(RoundError::Changed),
             }
-            if self.spec.borrow().trash_local_deletes {
-                gio::File::for_path(&p).trash_future(glib::Priority::DEFAULT).await.map_err(|e| std::io::Error::other(e.to_string()))?;
+            if trash {
+                self.trash(&item.path, &p, false).await?;
             } else {
                 std::fs::remove_file(&p)?;
             }

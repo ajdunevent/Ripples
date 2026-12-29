@@ -104,6 +104,17 @@ pub struct HeldDelete {
     pub excluded_total: u64,
     #[serde(default)]
     pub away: Option<String>,
+    #[serde(default)]
+    pub stuck: Option<Stuck>,
+}
+
+/// An item deleted on the server that can't be moved to the trash here.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Stuck {
+    /// It can still be deleted permanently.
+    pub deletable: bool,
+    /// It can be uploaded again.
+    pub readable: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

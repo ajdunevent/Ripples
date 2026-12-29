@@ -15,7 +15,7 @@ use ripples_core::engine::{ConnectionSpec, DeletedOn, Done, Engine, HeldGroupKin
 use ripples_core::exclude::{Rules, NO_SYNC_FILENAME};
 use ripples_core::journal::{self, Journal, SkipKind};
 use ripples_core::mounts::Away;
-pub use ripples_ipc::{AccountInfo, AccountList, ConflictInfo, ConflictSides, ConnStatus, HeldDelete, HeldGroup, SideInfo, SkipInfo, Status};
+pub use ripples_ipc::{AccountInfo, AccountList, ConflictInfo, ConflictSides, ConnStatus, HeldDelete, HeldGroup, SideInfo, SkipInfo, Status, Stuck};
 
 use crate::accounts::{self, Kind};
 use crate::config::{data_dir, AppConfig, CustomExcludePatterns, SyncConnection};
@@ -177,7 +177,7 @@ fn deleted_on_name(d: DeletedOn) -> String {
 }
 
 fn held_delete(h: &ripples_core::engine::HeldDelete) -> HeldDelete {
-    HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on: deleted_on_name(h.deleted_on), files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total, away: h.away.map(away_name) }
+    HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on: deleted_on_name(h.deleted_on), files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total, away: h.away.map(away_name), stuck: h.stuck.map(|s| Stuck { deletable: s.deletable, readable: s.readable }) }
 }
 
 fn away_name(a: Away) -> String {
@@ -192,7 +192,7 @@ fn away_name(a: Away) -> String {
 fn held_from(h: &HeldDelete) -> ripples_core::engine::HeldDelete {
     let deleted_on = if h.deleted_on == "local" { DeletedOn::Local } else { DeletedOn::Remote };
     let away = [Away::NotMounted, Away::DifferentDisk, Away::NoAccess].into_iter().find(|a| h.away.as_deref() == Some(&away_name(*a)));
-    ripples_core::engine::HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on, files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total, away }
+    ripples_core::engine::HeldDelete { path: h.path.clone(), is_dir: h.is_dir, deleted_on, files: h.files, excluded: h.excluded.clone(), excluded_total: h.excluded_total, away, stuck: h.stuck.map(|s| ripples_core::engine::Stuck { deletable: s.deletable, readable: s.readable }) }
 }
 
 fn held_groups(engine: &Engine) -> Vec<HeldGroup> {
@@ -1575,8 +1575,16 @@ impl Service {
         if r.errors.is_empty() {
             self.reachable();
         }
-        let before: HashSet<String> = c.status.borrow().held.iter().filter(|g| g.away.is_none()).flat_map(|g| g.members.iter().map(|m| m.path.clone())).collect();
-        let (away, held): (Vec<_>, Vec<_>) = r.held_deletes.iter().partition(|h| h.away.is_some());
+        let before: HashSet<String> = c.status.borrow().held.iter().filter(|g| g.away.is_none()).flat_map(|g| g.members.iter().filter(|m| m.stuck.is_none()).map(|m| m.path.clone())).collect();
+        let (stuck, held): (Vec<_>, Vec<_>) = r.held_deletes.iter().partition(|h| h.stuck.is_some());
+        let (away, held): (Vec<_>, Vec<_>) = held.into_iter().partition(|h| h.away.is_some());
+        {
+            let status = c.status.borrow();
+            let known: HashSet<&String> = status.held.iter().flat_map(|g| &g.members).filter(|m| m.stuck.is_some()).map(|m| &m.path).collect();
+            for h in stuck.iter().filter(|h| h.stuck.is_some_and(|s| !s.deletable) && !known.contains(&h.path)) {
+                self.log.info(format!("[{name}] {}: deleted on the server, but there's no permission to delete it here", h.path));
+            }
+        }
         let key = format!("mass-delete:{}", c.cfg.id);
         if held.is_empty() {
             self.withdraw(&key);

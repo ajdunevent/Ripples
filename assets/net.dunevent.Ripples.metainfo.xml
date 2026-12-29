@@ -73,6 +73,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.4.1" date="2026-12-28">
+      <description>
+        <ul>
+          <li>Editing a downloaded file no longer causes a false conflict on servers that compress downloads, such as Nextcloud All-in-One</li>
+          <li>The same files are no longer downloaded again and again from those servers</li>
+          <li>Read-only files, and files that belong to another user, can be moved to the trash</li>
+          <li>Items deleted on the server that can't be deleted here are listed in Sync issues instead of being tried again every minute</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-28">
       <description>
         <ul>

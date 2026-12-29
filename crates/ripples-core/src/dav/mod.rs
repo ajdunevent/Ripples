@@ -38,11 +38,23 @@ fn header_fileid(raw: &str) -> String {
 }
 
 /// Strong ETags lose their quotes so PROPFIND and response-header values compare equal.
-/// Weak ETags are kept verbatim.
+/// Weak ETags are kept verbatim. Caddy and Apache add the encoding to the ETag of a compressed response.
 pub fn normalize_etag(raw: &str) -> Option<String> {
     let s = raw.trim();
-    let s = if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') { &s[1..s.len() - 1] } else { s };
+    let s = if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') { without_encoding(&s[1..s.len() - 1]) } else { s };
     (!s.is_empty()).then(|| s.to_string())
+}
+
+fn without_encoding(etag: &str) -> &str {
+    ["-gzip", "-zstd", "-br", "-deflate"].iter().find_map(|e| etag.strip_suffix(e)).unwrap_or(etag)
+}
+
+/// Whether two ETags mean the same contents. nginx makes the ETag of a compressed response weak.
+pub fn same_version(a: &str, b: &str) -> bool {
+    fn core(e: &str) -> &str {
+        without_encoding(e.strip_prefix("W/").unwrap_or(e).trim_matches('"'))
+    }
+    core(a) == core(b)
 }
 
 fn quote_etag(etag: &str) -> String {
@@ -532,7 +544,7 @@ impl DavClient {
             return Err(DavError::Status { method: "GET", path: rel.into(), code });
         }
         let rh = m.response_headers().unwrap();
-        let etag = rh.one("ETag").or_else(|| rh.one("OC-ETag")).and_then(|e| normalize_etag(&e));
+        let etag = rh.one("OC-ETag").or_else(|| rh.one("ETag")).and_then(|e| normalize_etag(&e));
         let mtime = rh.one("Last-Modified").and_then(|d| soup::date_time_new_from_http_string(&d)).map(|d| d.to_unix());
         let resumed = code == 206 && have > 0;
         if resumed && etag.as_deref() != resume_etag {
@@ -671,6 +683,9 @@ mod tests {
         assert_eq!(normalize_etag(" abc ").as_deref(), Some("abc"));
         assert_eq!(normalize_etag("W/\"abc\"").as_deref(), Some("W/\"abc\""));
         assert_eq!(normalize_etag("\"\""), None);
+        assert_eq!(normalize_etag("\"abc-gzip\"").as_deref(), Some("abc"));
+        assert!(same_version("abc", "abc-gzip") && same_version("abc", "W/\"abc\""));
+        assert!(!same_version("abc", "abd-gzip"));
         assert_eq!(quote_etag("abc"), "\"abc\"");
         assert_eq!(quote_etag("W/\"abc\""), "W/\"abc\"");
     }

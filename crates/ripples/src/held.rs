@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use adw::prelude::*;
-use ripples_ipc::{ConnStatus, HeldGroup};
+use ripples_ipc::{ConnStatus, HeldGroup, Stuck};
 
 use crate::app::Ui;
 use crate::util::{self, spawn};
@@ -44,7 +44,10 @@ const CHOICES: [Option<Choice>; 3] = [None, Some(Choice::Delete), Some(Choice::R
 /// Icon, name, and explanation of each choice on a page, in `CHOICES` order.
 struct Options {
     rows: [(&'static str, &'static str, &'static str); 3],
+    can_delete: bool,
     can_restore: bool,
+    /// Deleting doesn't go through the trash.
+    permanent: bool,
 }
 
 impl Options {
@@ -61,7 +64,31 @@ impl Options {
         };
         Options {
             rows: [("preferences-system-time-symbolic", "Wait", "Leave everything as it is for now"), ("user-trash-symbolic", "Delete", delete), restore],
+            can_delete: true,
             can_restore: away != Some("no-access"),
+            permanent: false,
+        }
+    }
+
+    fn for_stuck(&self, s: Stuck) -> Self {
+        let mut rows = self.rows;
+        if s.deletable {
+            rows[1].1 = "Delete permanently";
+        } else {
+            rows[0].2 = "Try again when permissions change";
+            rows[1].2 = "Ripples lacks permission";
+        }
+        if !s.readable {
+            rows[2].2 = "Ripples lacks permission";
+        }
+        Options { rows, can_delete: s.deletable, can_restore: s.readable, permanent: s.deletable }
+    }
+
+    fn allows(&self, c: Option<Choice>) -> bool {
+        match c {
+            None => true,
+            Some(Choice::Delete) => self.can_delete,
+            Some(Choice::Restore) => self.can_restore,
         }
     }
 }
@@ -99,7 +126,7 @@ impl Node {
     }
 
     fn set_down(&self, c: Option<Choice>) {
-        self.choice.set(c);
+        self.choice.set(c.filter(|_| self.options.allows(c)));
         for k in self.children.borrow().iter().flatten() {
             k.set_down(c);
         }
@@ -223,6 +250,11 @@ fn line_for(g: &HeldGroup, conn_name: &str) -> Line {
         let title = if g.path.is_empty() { format!("<b>{}</b>", glib::markup_escape_text(conn_name)) } else { path_markup(&g.path) };
         return Line { title, subtitle: Some(files_text(g.files)), paths, dir: None, files: g.files, excluded, members: None };
     }
+    if let Some(m) = g.members.iter().find(|m| m.stuck.is_some()) {
+        let what = if m.is_dir { "folder" } else { "file" };
+        let why = if m.stuck.is_some_and(|s| s.deletable) { format!("This {what} can't be moved to the trash") } else { format!("No permission to delete this {what}") };
+        return Line { title: path_markup(&g.path), subtitle: Some(why), paths, dir: None, files: g.files, excluded, members: None };
+    }
     match g.kind.as_str() {
         "contents" => Line { title: format!("Contents of {}", path_markup(&g.path)), subtitle: None, paths, dir: None, files: g.files, excluded, members: Some(members) },
         "everything" => Line {
@@ -271,7 +303,7 @@ fn add_line(ui: &Rc<Ui>, conn: &str, line: Line, options: &Rc<Options>, parent: 
         let check = gtk::Image::from_icon_name("object-select-symbolic");
         content.append(&check);
         checks.push(check);
-        list.append(&gtk::ListBoxRow::builder().child(&content).sensitive(options.can_restore || CHOICES[i] != Some(Choice::Restore)).build());
+        list.append(&gtk::ListBoxRow::builder().child(&content).sensitive(options.allows(CHOICES[i])).build());
     }
     let popover = gtk::Popover::builder().child(&list).build();
     let icon = gtk::Image::builder().halign(gtk::Align::Center).valign(gtk::Align::Center).build();
@@ -409,6 +441,10 @@ pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Optio
         let mut roots = Vec::new();
         for g in groups {
             let add = |w: &gtk::Widget| list.append(w);
+            let options = match g.members.iter().find_map(|m| m.stuck) {
+                Some(s) => Rc::new(options.for_stuck(s)),
+                None => options.clone(),
+            };
             roots.push(add_line(ui, &c.id, line_for(g, &c.name), &options, Weak::new(), 0, &add));
         }
         hint.set_label(match roots.as_slice() {
@@ -428,6 +464,7 @@ pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Optio
         bar.append(&apply);
         content.append(&bar);
         for (b, choice) in [(&all_delete, Choice::Delete), (&all_restore, Choice::Restore)] {
+            b.set_sensitive(roots.iter().any(|r| r.options.allows(Some(choice))));
             let roots = roots.clone();
             b.connect_clicked(move |_| {
                 for r in roots.iter() {
@@ -443,6 +480,7 @@ pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Optio
             if delete.is_empty() && restore.is_empty() {
                 return;
             }
+            let past_trash = roots.iter().any(|r| r.options.permanent && r.choice.get() == Some(Choice::Delete));
             let excluded = Excluded::sum(&excluded);
             let (on_apply, b) = (on_apply.clone(), b.clone());
             spawn(async move {
@@ -463,7 +501,11 @@ pub fn page(ui: &Rc<Ui>, c: &ConnStatus, side: &str, on_apply: OnApply) -> Optio
                     }
                     return;
                 }
-                if !delete.is_empty() && !util::confirm(&b, "Delete files?", &format!("The chosen items are removed from {other} too."), "Delete").await {
+                let mut body = format!("The chosen items are removed from {other} too.");
+                if past_trash {
+                    body.push_str(" Those that can't be moved to the trash are deleted permanently.");
+                }
+                if !delete.is_empty() && !util::confirm(&b, "Delete files?", &body, "Delete").await {
                     return;
                 }
                 on_apply(delete, restore, Vec::new());
