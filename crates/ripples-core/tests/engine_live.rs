@@ -295,6 +295,97 @@ fn two_way_lifecycle() {
 }
 
 #[test]
+fn shared_no_sync_lines() {
+    run(async {
+        let a = Fixture::new("shared").await;
+        let b = Fixture { client: a.client.clone(), local: a.local.with_extension("b"), remote: a.remote.clone() };
+        std::fs::create_dir_all(&b.local).unwrap();
+        let (ea, eb) = (a.engine(Direction::Both, instant(), Rules::default()), b.engine(Direction::DownloadOnly, instant(), Rules::default()));
+        let list = |f: &Fixture, p: &str| std::fs::read_to_string(f.lp(p)).ok();
+        let server = |t: &BTreeMap<String, Option<String>>, p: &str| t.get(p).cloned().flatten();
+        // A new folder's lines reach the server once it exists, and so the other device's copy of it.
+        a.write("p/.no-sync", "keys\n/ target\n");
+        a.write("p/keys", "k");
+        a.write("p/target/o", "o");
+        a.write("p/src", "s");
+        for i in 0..20 {
+            a.write(&format!("other/{i}"), "o");
+        }
+        let r = ea.round(&full()).await.unwrap();
+        assert!(r.dirty_again.contains("p"), "{r:?}");
+        ea.round(&RoundOptions { dirty: r.dirty_again, ..Default::default() }).await.unwrap();
+        let t = a.remote_tree().await;
+        assert_eq!(server(&t, "p/.no-sync").as_deref(), Some("target\n"));
+        assert!(!t.contains_key("p/target") && !t.contains_key("p/keys") && t.contains_key("p/src"), "{t:?}");
+        let r = eb.round(&full()).await.unwrap();
+        eb.round(&RoundOptions { dirty: r.dirty_again, ..Default::default() }).await.unwrap();
+        assert_eq!(list(&b, "p/.no-sync").as_deref(), Some("/ target\n"));
+
+        // A one-way device adds one and drops one.
+        b.write("p/.no-sync", "# b\n/ out\nmine\n");
+        b.write("p/out/x", "x");
+        eb.round(&dirty(&["p"])).await.unwrap();
+        assert_eq!(server(&a.remote_tree().await, "p/.no-sync").as_deref(), Some("out\n"));
+        ea.round(&RoundOptions::default()).await.unwrap();
+        ea.round(&full()).await.unwrap();
+        assert_eq!(list(&a, "p/.no-sync").as_deref(), Some("keys\n/ out\n"));
+        let t = a.remote_tree().await;
+        assert!(t.contains_key("p/target/o") && !t.contains_key("p/out"), "{t:?}");
+
+        // Taking the mark away keeps the name to this device.
+        a.write("p/.no-sync", "keys\nout\n");
+        ea.round(&dirty(&["p"])).await.unwrap();
+        assert_eq!(server(&a.remote_tree().await, "p/.no-sync").as_deref(), Some(""));
+        eb.round(&RoundOptions::default()).await.unwrap();
+        assert_eq!(list(&b, "p/.no-sync").as_deref(), Some("# b\nmine\n"));
+
+        // A list deleted as a whole comes back, on either side.
+        a.write("p/.no-sync", "/ log\n");
+        ea.round(&dirty(&["p"])).await.unwrap();
+        std::fs::remove_file(a.lp("p/.no-sync")).unwrap();
+        ea.round(&dirty(&["p"])).await.unwrap();
+        assert_eq!(list(&a, "p/.no-sync").as_deref(), Some("/ log\n"));
+        a.client.delete(&a.rp("p/.no-sync"), None).await.unwrap();
+        ea.round(&RoundOptions::default()).await.unwrap();
+        assert_eq!(server(&a.remote_tree().await, "p/.no-sync").as_deref(), Some("log\n"));
+
+        // Lists go along with their folder, and stay while something they list is there.
+        b.write("p/.no-sync", "# b\n/ log\nmine\n");
+        b.write("p/mine", "m");
+        let _ = std::fs::remove_dir_all(b.lp("p/out"));
+        eb.round(&full()).await.unwrap();
+        std::fs::remove_dir_all(a.lp("p")).unwrap();
+        for _ in 0..2 { ea.round(&full()).await.unwrap(); }
+        assert!(ea.held().is_empty(), "{:?}", ea.held());
+        assert!(!a.remote_tree().await.contains_key("p"), "{:?}", a.remote_tree().await);
+        for _ in 0..2 { eb.round(&full()).await.unwrap(); }
+        assert_eq!(list(&b, "p/.no-sync").as_deref(), Some("# b\n/ log\nmine\n"), "{:?}", b.local_tree());
+        assert!(b.lp("p/mine").exists() && !b.lp("p/src").exists(), "{:?}", b.local_tree());
+        b.client.mkcol(&b.rp("z")).await.unwrap();
+        b.put("z/f", "f").await;
+        eb.round(&RoundOptions::default()).await.unwrap();
+        b.write("z/.no-sync", "# b\nmine\n");
+        eb.round(&full()).await.unwrap();
+        b.client.delete(&b.rp("z"), None).await.unwrap();
+        for _ in 0..2 {
+            eb.round(&full()).await.unwrap();
+        }
+        assert!(!b.lp("z").exists(), "{:?}", b.local_tree());
+
+        // A list made on the server by hand keeps its comments.
+        a.client.mkcol(&a.rp("q")).await.unwrap();
+        a.put("q/.no-sync", "# by hand\nx\n").await;
+        let r = ea.round(&RoundOptions::default()).await.unwrap();
+        ea.round(&RoundOptions { dirty: r.dirty_again, ..Default::default() }).await.unwrap();
+        a.write("q/.no-sync", "/ x\n/ y\n");
+        ea.round(&dirty(&["q"])).await.unwrap();
+        assert_eq!(server(&a.remote_tree().await, "q/.no-sync").as_deref(), Some("# by hand\nx\ny\n"));
+        std::fs::remove_dir_all(&b.local).unwrap();
+        a.cleanup().await;
+    });
+}
+
+#[test]
 fn no_sync_survives_restart() {
     run(async {
         let f = Fixture::new("nosync").await;

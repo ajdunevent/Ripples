@@ -14,6 +14,7 @@ use crate::activity;
 use crate::account::NamePolicy;
 use crate::dav::{self, pace::MAX as MAX_REQUESTS, path, DavClient, DavError, Mkcol, Precondition, RangeHash, RemoteEntry};
 use crate::exclude::{self, Rules, NO_SYNC_FILENAME, TEMP_FILE_PREFIX};
+use crate::shared::{self, LocalList};
 use crate::journal::{ConflictKind, Journal, JournalError, Skip, SkipKind, UploadInfo};
 use crate::local::{self, LocalEntry};
 use crate::model::{Direction, LocalState, RemoteState, Row};
@@ -275,6 +276,22 @@ impl Resolution {
     }
 }
 
+/// Replaces a `.no-sync` that is still as it was read.
+fn write_list(p: &Path, was: &LocalList, text: &str) -> std::io::Result<()> {
+    if shared::read_list(p) != *was {
+        return Err(std::io::Error::other("changed during sync"));
+    }
+    let tmp = p.with_file_name(format!("{TEMP_FILE_PREFIX}no-sync"));
+    std::fs::write(&tmp, text)?;
+    let done = match std::fs::metadata(p) {
+        Ok(md) => std::fs::set_permissions(&tmp, md.permissions()),
+        Err(_) => Ok(()),
+    };
+    done.and_then(|()| std::fs::rename(&tmp, p)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     /// Listed or scanned live.
@@ -297,6 +314,9 @@ struct Item {
 struct Discovery {
     examined: usize,
     remote_no_sync: Vec<(String, HashSet<String>)>,
+    notes: Vec<(String, String)>,
+    /// Folders to look at again after this long.
+    again: Vec<(String, Duration)>,
     items: Vec<Item>,
     keeps_local: HashSet<String>,
     /// Excluded server entries in directories deleted on this device.
@@ -498,6 +518,7 @@ impl Engine {
 
         activity::set("replaying moves");
         report.remote_no_sync = std::mem::take(&mut first.remote_no_sync);
+        report.notes.append(&mut first.notes);
         let moves = self.apply_moves(first, &mut report).await?;
         if !moves.is_empty() {
             for m in &moves {
@@ -512,6 +533,11 @@ impl Engine {
         report.timing.folders = d.examined;
         report.timing.items = d.items.len();
         report.remote_no_sync.extend(d.remote_no_sync.iter().cloned());
+        report.notes.append(&mut d.notes);
+        for (p, wait) in &d.again {
+            report.retry_in(*wait);
+            report.dirty_again.insert(p.clone());
+        }
         activity::set("removing excluded entries from the journal");
         for (p, e) in &d.failed {
             report.errors.push((p.clone(), e.clone()));
@@ -538,6 +564,13 @@ impl Engine {
         let t = std::time::Instant::now();
         let failed = self.execute(plan, &d, &mut report).await;
         report.timing.apply = t.elapsed();
+        // Shared `.no-sync` names can only be passed on once both sides have the folder.
+        for (_, p) in report.done.iter().filter(|(d, _)| matches!(d, Done::CreatedRemote | Done::CreatedLocal)) {
+            let here = if self.journal.no_sync(p, true)?.is_empty() { HashSet::new() } else { self.local_shared(p).await.unwrap_or_default() };
+            if !here.is_empty() || !self.journal.no_sync(p, false)?.is_empty() {
+                report.dirty_again.insert(p.clone());
+            }
+        }
         activity::set("recording folder states");
         let t = std::time::Instant::now();
 
@@ -885,9 +918,13 @@ impl Engine {
             ls = Side::Live;
         }
         if ls == Side::Live && rs == Side::Journal {
-            let p = self.local_path(&path::join(dir, NO_SYNC_FILENAME));
-            let names = local::blocking(move || std::fs::read_to_string(p).map(|t| exclude::parse_no_sync(&t)).unwrap_or_default()).await;
-            if names != self.journal.no_sync(dir, true)? {
+            let shared = self.journal.shared_names(dir)?;
+            let (names, here) = match self.local_list(dir).await {
+                LocalList::Text(t) => (exclude::parse_no_sync(&t), shared::shared_names(&t)),
+                LocalList::Missing => (HashSet::new(), HashSet::new()),
+                LocalList::Unusable => (HashSet::new(), shared.clone()),
+            };
+            if names != self.journal.no_sync(dir, true)? || here != shared || self.journal.no_sync(dir, false)? != shared {
                 rs = Side::Live;
             }
         }
@@ -906,7 +943,7 @@ impl Engine {
         match rs {
             Side::Live => match listing.expect("listed above") {
                 Ok(entries) => {
-                    let mut no_sync_present = false;
+                    let mut list: Option<&RemoteEntry> = None;
                     for e in &entries {
                         let Some(rel) = self.strip_remote(&e.path) else { continue };
                         if rel == dir {
@@ -916,16 +953,21 @@ impl Engine {
                         }
                         let name = path::file_name(&rel).to_string();
                         if name == NO_SYNC_FILENAME && !e.is_dir {
-                            no_sync_present = true;
+                            list = Some(e);
                         }
                         remote.insert(name, RemoteState::from(e));
                     }
-                    let names = if no_sync_present {
-                        let b = self.client.get_bytes(&self.remote_path(&path::join(dir, NO_SYNC_FILENAME)), 64 * 1024).await?;
-                        exclude::parse_no_sync(&String::from_utf8_lossy(&b))
-                    } else {
-                        HashSet::new()
+                    let text = match list {
+                        Some(_) => {
+                            let b = self.client.get_bytes(&self.remote_path(&path::join(dir, NO_SYNC_FILENAME)), 64 * 1024).await?;
+                            String::from_utf8_lossy(&b).into_owned()
+                        }
+                        None => String::new(),
                     };
+                    let mut names = exclude::parse_no_sync(&text);
+                    if ls != Side::Absent {
+                        names = self.share_names(dir, list, dir_perms.as_deref(), &text, names, d).await?;
+                    }
                     if names != self.journal.no_sync(dir, false)? {
                         if ls == Side::Journal {
                             ls = Side::Live;
@@ -1009,7 +1051,8 @@ impl Engine {
             });
             let is_dir = l.as_ref().is_some_and(|s| s.is_dir) || r.is_some_and(|s| s.is_dir) || b.is_some_and(|s| s.is_dir());
             if let Some(reason) = rules.reason(&no_sync, &rel, is_dir) {
-                if !reason.auto_removable() {
+                // A list only matters to the folder it's in.
+                if !reason.auto_removable() && (is_dir || name != NO_SYNC_FILENAME) {
                     if l.is_some() {
                         d.keeps_local.insert(dir.to_string());
                     }
@@ -1086,6 +1129,113 @@ impl Engine {
             d.excluded_remote.append(&mut excluded_here);
         }
         Ok(())
+    }
+
+    async fn local_list(&self, dir: &str) -> LocalList {
+        let p = self.local_path(&path::join(dir, NO_SYNC_FILENAME));
+        local::blocking(move || shared::read_list(&p)).await
+    }
+
+    async fn local_shared(&self, dir: &str) -> Option<HashSet<String>> {
+        match self.local_list(dir).await {
+            LocalList::Text(t) => Some(shared::shared_names(&t)),
+            _ => None,
+        }
+    }
+
+    /// Brings the shared names in `dir` together: the server's `.no-sync` lists them, and this
+    /// device's has a marked line for each. Returns the server's names.
+    async fn share_names(
+        &self,
+        dir: &str,
+        entry: Option<&RemoteEntry>,
+        dir_perms: Option<&str>,
+        server_text: &str,
+        server: HashSet<String>,
+        d: &mut Discovery,
+    ) -> Result<HashSet<String>, RoundError> {
+        let base = self.journal.shared_names(dir)?;
+        let list = self.local_list(dir).await;
+        // A list that went away as a whole drops nothing; only a deleted line does.
+        let (text, here) = match &list {
+            LocalList::Unusable => return Ok(server),
+            LocalList::Missing => ("", base.clone()),
+            LocalList::Text(t) => (t.as_str(), shared::shared_names(t)),
+        };
+        if list == LocalList::Missing && !base.is_empty() {
+            // The folder may be on its way out.
+            let (p, settle) = (self.local_path(dir), self.tuning.delete_settle);
+            if let Some(wait) = local::blocking(move || local::unsettled(&p, settle)).await {
+                d.again.push((dir.to_string(), wait));
+                return Ok(server);
+            }
+        }
+        let there = if entry.is_none() { base.clone() } else { server.clone() };
+        let mut names = shared::merge(&base, &here, &there);
+        let rel = path::join(dir, NO_SYNC_FILENAME);
+        let mut on_server = names.clone();
+        if names != server {
+            let writable = match entry {
+                Some(e) => e.permissions.as_deref().is_none_or(|p| p.contains('W')),
+                None => dir_perms.is_none_or(|p| p.contains('C')),
+            };
+            let accepted = match writable {
+                true => self.put_list(&rel, entry, &shared::edit_server(server_text, &names)).await,
+                false => Ok(false),
+            };
+            if matches!(accepted, Err(RoundError::Changed)) {
+                d.again.push((dir.to_string(), Duration::from_secs(1)));
+                return Ok(server);
+            }
+            if !accepted? {
+                // Names added here still work on this device.
+                names = server.union(&here).filter(|n| server.contains(*n) || !base.contains(*n)).cloned().collect();
+                on_server = server;
+            }
+        }
+        let new = shared::edit_local(text, &names);
+        if new != text {
+            let (p, was) = (self.local_path(&rel), list.clone());
+            if let Err(e) = local::blocking(move || write_list(&p, &was, &new)).await {
+                d.notes.push((rel, format!("couldn't be updated: {e}")));
+                return Ok(on_server);
+            }
+        }
+        if on_server != base {
+            let named = |a: &HashSet<String>, b: &HashSet<String>| {
+                let mut v: Vec<&str> = a.difference(b).map(String::as_str).collect();
+                v.sort_unstable();
+                v.join(", ")
+            };
+            for (what, l) in [("now shared", named(&on_server, &base)), ("no longer shared", named(&base, &on_server))] {
+                if !l.is_empty() {
+                    d.notes.push((rel.clone(), format!("{what}: {l}")));
+                }
+            }
+            self.journal.set_shared_names(dir, &on_server)?;
+        }
+        Ok(on_server)
+    }
+
+    /// False if the server refuses the change.
+    async fn put_list(&self, rel: &str, entry: Option<&RemoteEntry>, text: &str) -> Result<bool, RoundError> {
+        let cond = match entry {
+            Some(e) => e.etag.clone().map_or(Precondition::None, Precondition::IfMatch),
+            None => Precondition::IfNoneMatch,
+        };
+        let tmp = glib::tmp_dir().join(format!("{TEMP_FILE_PREFIX}{:016x}", xxhash_rust::xxh3::xxh3_64(format!("{rel}{}", glib::real_time()).as_bytes())));
+        std::fs::write(&tmp, text)?;
+        let r = self.client.put(&self.remote_path(rel), &tmp, text.len() as u64, None, &cond, &|_| {}).await;
+        let _ = std::fs::remove_file(&tmp);
+        match r {
+            Ok(put) => {
+                self.wrote(put.fileid.as_deref());
+                Ok(true)
+            }
+            Err(e) if matches!(e.status(), Some(400 | 403 | 404 | 405 | 409 | 415)) => Ok(false),
+            Err(e) if e.is_precondition_failed() => Err(RoundError::Changed),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Replays detected moves on the other side. Returns the moves applied.
@@ -2087,6 +2237,11 @@ impl Engine {
             if reason.is_some_and(|r| r.auto_removable()) {
                 if is_dir { std::fs::remove_dir_all(dir.join(&name))? } else { std::fs::remove_file(dir.join(&name))? }
             }
+        }
+        // Last, and only when alone: anything left may be there because of it.
+        let list = dir.join(NO_SYNC_FILENAME);
+        if std::fs::read_dir(dir)?.count() == 1 && std::fs::symlink_metadata(&list).is_ok_and(|m| !m.is_dir()) {
+            std::fs::remove_file(list)?;
         }
         Ok(())
     }

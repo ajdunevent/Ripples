@@ -167,6 +167,12 @@ fn round_summary(r: &Report) -> String {
     sentence(&parts.join(", "))
 }
 
+fn open_url(url: String) {
+    glib::spawn_future_local(async move {
+        let _ = gio::AppInfo::launch_default_for_uri_future(&url, None::<&gio::AppLaunchContext>).await;
+    });
+}
+
 fn sentence(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
@@ -334,7 +340,9 @@ pub struct Service {
     notify_creds: RefCell<Option<(String, String, zeroize::Zeroizing<String>)>>,
     /// Newest server notification already seen.
     notify_seen: Cell<i64>,
-    notify_links: Rc<RefCell<std::collections::HashMap<String, String>>>,
+    notify_links: RefCell<std::collections::HashMap<String, String>>,
+    /// The server's notifications at the last fetch, by key.
+    notify_list: RefCell<std::collections::HashMap<String, account::ServerNotification>>,
     /// Set while the server can't be reached although the device is online.
     unreachable_since: Cell<Option<std::time::Instant>>,
     /// Metered state of the device the server is reached over, when NetworkManager knows it.
@@ -408,7 +416,8 @@ impl Service {
                 names: RefCell::default(),
                 notify_creds: RefCell::default(),
                 notify_seen: Cell::new(i64::MAX),
-                notify_links: Rc::default(),
+                notify_links: RefCell::default(),
+                notify_list: RefCell::default(),
                 unreachable_since: Cell::new(None),
                 route: RefCell::default(),
             }
@@ -438,15 +447,17 @@ impl Service {
         }));
         {
             let log = svc.log.clone();
-            let links = svc.notify_links.clone();
-            let n = crate::notify::Notifier::new(&svc.bus, svc.log.clone(), move |key| match links.borrow().get(key) {
-                Some(url) => {
-                    let url = url.clone();
-                    glib::spawn_future_local(async move {
-                        let _ = gio::AppInfo::launch_default_for_uri_future(&url, None::<&gio::AppLaunchContext>).await;
-                    });
+            let w = Rc::downgrade(&svc);
+            let n = crate::notify::Notifier::new(&svc.bus, svc.log.clone(), move |key, button| {
+                let Some(s) = w.upgrade() else { return };
+                if let Some(i) = button {
+                    return s.answer(key, i);
                 }
-                None => crate::notify::open_ui(&log, Some(key)),
+                let link = s.notify_links.borrow().get(key).cloned();
+                match link {
+                    Some(url) => open_url(url),
+                    None => crate::notify::open_ui(&log, Some(key)),
+                }
             });
             *svc.notifier.borrow_mut() = Some(n);
         }
@@ -485,9 +496,49 @@ impl Service {
         };
         if cfg.notifications_enabled && wanted {
             if let Some(n) = self.notifier.borrow().as_ref() {
-                n.show(key, summary, body);
+                let list = self.notify_list.borrow();
+                let request = list.get(key);
+                let buttons: Vec<&str> = request.map(|r| r.actions.iter().map(|a| a.label.as_str()).collect()).unwrap_or_default();
+                n.show(key, summary, body, &buttons, request.is_some_and(|r| r.login_request));
             }
         }
+    }
+
+    /// Carries out button `i` of a server notification.
+    fn answer(&self, key: &str, i: usize) {
+        let Some(request) = self.notify_list.borrow().get(key).cloned() else { return };
+        let Some(action) = request.actions.get(i).cloned() else { return };
+        let Some(method) = action.method else { return open_url(action.url) };
+        let Some((server, login, pass)) = self.notify_creds.borrow().clone() else { return };
+        let (me, key) = (self.me(), key.to_string());
+        let busy = self.busy();
+        glib::spawn_future_local(async move {
+            let r = account::run_action(&server, &login, &pass, &method, &action.url).await;
+            drop(busy);
+            me.log.info(format!("server notification \"{}\": {}{}", request.subject, action.label, match &r {
+                Ok(()) => String::new(),
+                Err(e) => format!(" failed: {e:?}"),
+            }));
+            match r {
+                Ok(()) => me.forget_server_notification(&key),
+                Err(account::ActionError::Gone) => {
+                    me.forget_server_notification(&key);
+                    me.notify(Category::Server, &format!("gone-{key}"), &request.subject, "This request has expired or was already answered.");
+                    return;
+                }
+                Err(account::ActionError::Other(why)) => {
+                    me.notify(Category::Server, &key, &request.subject, &format!("\u{201c}{}\u{201d} didn\u{2019}t work: {why}. Try again.", action.label));
+                    return;
+                }
+            }
+            me.fetch_server_notifications().await;
+        });
+    }
+
+    fn forget_server_notification(&self, key: &str) {
+        self.withdraw(key);
+        self.notify_links.borrow_mut().remove(key);
+        self.notify_list.borrow_mut().remove(key);
     }
 
     fn shown(&self, key: &str) -> bool {
@@ -515,13 +566,16 @@ impl Service {
         }
     }
 
-    /// Shows server notifications newer than any seen. The first fetch only records what's there.
+    /// Shows server notifications newer than any seen, and withdraws those the server no longer
+    /// has. The first fetch only records what's there, except for login requests.
     async fn fetch_server_notifications(&self) {
         let Some((server, login, pass)) = self.notify_creds.borrow().clone() else { return };
         if self.frozen.get() {
             return;
         }
         let _busy = self.busy();
+        // Only these can be missing from the answer because the server dropped them.
+        let before = self.notifier.borrow().as_ref().map(|n| n.shown()).unwrap_or_default();
         let list = match account::notifications(&server, &login, &pass).await {
             Ok(l) => l,
             Err(e) => {
@@ -531,12 +585,20 @@ impl Service {
         };
         let seen = self.notify_seen.get();
         let newest = list.iter().map(|n| n.id).max().unwrap_or(0);
-        if seen != i64::MAX {
-            for n in list.iter().filter(|n| n.id > seen) {
-                let key = format!("server:{}", n.id);
-                if let Some(link) = &n.link {
-                    self.notify_links.borrow_mut().insert(key.clone(), link.clone());
-                }
+        for key in before.keys().filter(|k| k.strip_prefix("server:").and_then(|i| i.parse().ok()).is_some_and(|i: i64| !list.iter().any(|n| n.id == i))) {
+            self.forget_server_notification(key);
+        }
+        self.notify_links.borrow_mut().retain(|k, _| self.shown(k));
+        self.notify_list.borrow_mut().retain(|k, _| self.shown(k));
+        // All of them: a daemon that took over has the shown ones without their buttons.
+        for n in &list {
+            let key = format!("server:{}", n.id);
+            self.notify_links.borrow_mut().insert(key.clone(), n.link.clone().unwrap_or_else(|| server.clone()));
+            self.notify_list.borrow_mut().insert(key, n.clone());
+        }
+        for n in list.iter().filter(|n| n.alert && if seen == i64::MAX { n.login_request } else { n.id > seen }) {
+            let key = format!("server:{}", n.id);
+            if !self.shown(&key) {
                 self.notify(Category::Server, &key, &n.subject, &n.message);
             }
         }
@@ -902,6 +964,7 @@ impl Service {
                 c.rate_limit().set_kib_per_sec(self.config.borrow().bandwidth_limit_kbps);
             }
             self.arm_poll();
+            self.refresh_route();
             if !self.config.borrow().limit_busy_files {
                 for c in self.conns.borrow().values() {
                     self.release_held_back(c, c.engine.take_all_held_back());
@@ -977,12 +1040,16 @@ impl Service {
 
     /// Rechecks which device reaches the server; a change lifts or sets a metered hold.
     fn refresh_route(&self) {
+        if !self.config.borrow().pause_on_metered {
+            self.route.borrow_mut().take();
+            return;
+        }
         let Some(peer) = self.client.borrow().as_ref().and_then(|c| c.peer()) else { return };
         let me = self.me();
         glib::spawn_future_local(async move {
             let Ok(sys) = gio::bus_get_future(gio::BusType::System).await else { return };
             let r = route::check(&sys, peer).await;
-            if *me.route.borrow() == r {
+            if *me.route.borrow() == r || !me.config.borrow().pause_on_metered {
                 return;
             }
             me.log.info(match &r {

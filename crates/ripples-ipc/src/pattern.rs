@@ -3,7 +3,22 @@
 use std::collections::HashSet;
 
 pub fn parse_no_sync(contents: &str) -> HashSet<String> {
-    contents.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect()
+    contents.lines().filter_map(no_sync_line).map(|l| l.name.to_string()).collect()
+}
+
+pub struct NoSyncLine<'a> {
+    pub name: &'a str,
+    /// Marked with a leading `/ `, which no file name can start with.
+    pub shared: bool,
+}
+
+/// None for blank lines and comments.
+pub fn no_sync_line(line: &str) -> Option<NoSyncLine<'_>> {
+    let line = line.trim();
+    match line.strip_prefix('/').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+        Some(r) => Some(NoSyncLine { name: r.trim_start(), shared: true }).filter(|l| !l.name.is_empty()),
+        None => Some(NoSyncLine { name: line, shared: false }).filter(|l| !l.name.is_empty() && !l.name.starts_with('#')),
+    }
 }
 
 /// Catches patterns that can never match anything.

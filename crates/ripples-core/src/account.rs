@@ -204,6 +204,83 @@ pub struct ServerNotification {
     pub subject: String,
     pub message: String,
     pub link: Option<String>,
+    pub actions: Vec<ServerAction>,
+    /// Another device is waiting for a login to be approved.
+    pub login_request: bool,
+    /// False when the server wants it listed without an alert.
+    pub alert: bool,
+}
+
+/// A button of a server notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerAction {
+    pub label: String,
+    pub url: String,
+    /// GET, POST, PUT, or DELETE; None opens `url` in the browser.
+    pub method: Option<String>,
+}
+
+/// `link` at the account's own address, or None if it leads to another host.
+fn on_server(server: &str, link: &str) -> Option<String> {
+    let base = glib::Uri::parse(server, glib::UriFlags::NONE).ok()?;
+    let to = base.parse_relative(link, glib::UriFlags::ENCODED).ok()?;
+    if !to.host()?.eq_ignore_ascii_case(&base.host()?) {
+        return None;
+    }
+    let origin = server.splitn(4, '/').take(3).collect::<Vec<_>>().join("/");
+    Some(format!("{origin}{}{}", to.path(), to.query().map(|q| format!("?{q}")).unwrap_or_default()))
+}
+
+fn parse_notification(server: &str, n: &Value) -> Option<ServerNotification> {
+    let text = |k: &str| n[k].as_str().unwrap_or_default().to_string();
+    let action = |a: &Value| {
+        let label = a["label"].as_str().filter(|l| !l.is_empty())?.to_string();
+        let link = a["link"].as_str().filter(|l| !l.is_empty())?;
+        match a["type"].as_str()?.to_uppercase() {
+            m if m == "WEB" => Some(ServerAction { label, url: on_server(server, link).unwrap_or_else(|| link.to_string()), method: None }),
+            // The request carries the account's credentials.
+            m if matches!(m.as_str(), "GET" | "POST" | "PUT" | "DELETE") => Some(ServerAction { label, url: on_server(server, link)?, method: Some(m) }),
+            _ => None,
+        }
+    };
+    Some(ServerNotification {
+        id: n["notification_id"].as_i64()?,
+        subject: text("subject"),
+        message: text("message"),
+        link: n["link"].as_str().filter(|l| !l.is_empty()).map(|l| on_server(server, l).unwrap_or_else(|| l.to_string())),
+        actions: n["actions"].as_array().map(|a| a.iter().filter_map(action).collect()).unwrap_or_default(),
+        login_request: n["app"] == "twofactor_nextcloud_notification",
+        alert: n["shouldNotify"].as_bool().unwrap_or(true),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ActionError {
+    /// Expired, or answered elsewhere.
+    Gone,
+    Other(String),
+}
+
+/// Sends what a notification's button stands for.
+pub async fn run_action(server: &str, login: &str, password: &str, method: &str, url: &str) -> Result<(), ActionError> {
+    let server = server.trim_end_matches('/');
+    let url = on_server(server, url).ok_or_else(|| ActionError::Other("it leads to another server".into()))?;
+    let method = ["GET", "POST", "PUT", "DELETE"].into_iter().find(|m| *m == method).ok_or_else(|| ActionError::Other(format!("unknown request type {method}")))?;
+    let client = DavClient::new(Endpoint { files_url: server.to_string(), uploads_url: None, login: login.to_string(), password: password.to_string().into() });
+    let headers = [("OCS-APIRequest", "true"), ("Accept", "application/json"), ("Content-Type", "application/x-www-form-urlencoded")];
+    let (code, body) = client.request_url(method, &url, &headers).await.map_err(|e| ActionError::Other(e.to_string()))?;
+    action_result(code, &String::from_utf8_lossy(&body))
+}
+
+/// OCS v1 answers errors with HTTP 200 and puts the code in the body, where 100 is success.
+fn action_result(code: u32, body: &str) -> Result<(), ActionError> {
+    let inner = || body.split_once("statuscode")?.1.trim_start_matches(|c: char| !c.is_ascii_digit()).split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok();
+    let code = if code == 200 { inner().unwrap_or(200) } else { code };
+    match code {
+        100 | 200..=299 => Ok(()),
+        403 | 404 | 410 | 998 => Err(ActionError::Gone),
+        c => Err(ActionError::Other(format!("the server answered with error {c}"))),
+    }
 }
 
 /// The user's current notifications from the server's notifications app, oldest first.
@@ -211,21 +288,7 @@ pub async fn notifications(server: &str, login: &str, password: &str) -> Result<
     let server = server.trim_end_matches('/');
     let client = DavClient::new(Endpoint { files_url: server.to_string(), uploads_url: None, login: login.to_string(), password: password.to_string().into() });
     let data = ocs(&client, &format!("{server}/ocs/v2.php/apps/notifications/api/v2/notifications?format=json")).await?;
-    let mut out: Vec<ServerNotification> = data
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|n| {
-                    Some(ServerNotification {
-                        id: n["notification_id"].as_i64()?,
-                        subject: n["subject"].as_str().unwrap_or_default().to_string(),
-                        message: n["message"].as_str().unwrap_or_default().to_string(),
-                        link: n["link"].as_str().filter(|l| !l.is_empty()).map(str::to_string),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut out: Vec<ServerNotification> = data.as_array().map(|a| a.iter().filter_map(|n| parse_notification(server, n)).collect()).unwrap_or_default();
     out.sort_by_key(|n| n.id);
     Ok(out)
 }
@@ -284,6 +347,40 @@ mod tests {
             characters: vec!["\\".into(), "/".into(), "\n".into()],
             extensions: vec![".part".into(), ".filepart".into(), " ".into()],
         }
+    }
+
+    #[test]
+    fn notification_buttons() {
+        let n = serde_json::json!({
+            "notification_id": 7, "app": "twofactor_nextcloud_notification", "subject": "Login attempt", "message": "m", "link": "",
+            "actions": [
+                {"label": "Approve", "link": "http://Cloud.example/ocs/v2.php/a/1?x=a%20b", "type": "POST", "primary": true},
+                {"label": "Cancel", "link": "/ocs/v2.php/a/1", "type": "DELETE", "primary": false},
+                {"label": "Elsewhere", "link": "https://evil.example/a", "type": "POST"},
+                {"label": "Read", "link": "https://other.example/news", "type": "WEB"},
+                {"label": "Odd", "link": "https://cloud.example/a", "type": "PATCH"},
+            ]
+        });
+        let n = parse_notification("https://cloud.example:444/nc", &n).unwrap();
+        assert!(n.login_request && n.alert && n.link.is_none());
+        let got: Vec<_> = n.actions.iter().map(|a| (a.label.as_str(), a.method.as_deref(), a.url.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("Approve", Some("POST"), "https://cloud.example:444/ocs/v2.php/a/1?x=a%20b"),
+                ("Cancel", Some("DELETE"), "https://cloud.example:444/ocs/v2.php/a/1"),
+                ("Read", None, "https://other.example/news"),
+            ]
+        );
+    }
+
+    #[test]
+    fn action_answers() {
+        assert_eq!(action_result(202, ""), Ok(()));
+        assert_eq!(action_result(200, r#"{"ocs":{"meta":{"status":"ok","statuscode":100}}}"#), Ok(()));
+        assert_eq!(action_result(200, "<ocs><meta><statuscode>998</statuscode></meta></ocs>"), Err(ActionError::Gone));
+        assert_eq!(action_result(404, ""), Err(ActionError::Gone));
+        assert!(matches!(action_result(500, ""), Err(ActionError::Other(_))));
     }
 
     #[test]

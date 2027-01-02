@@ -49,6 +49,13 @@ impl Backend {
     }
 }
 
+/// Names of button actions, followed by the button's index.
+const BUTTON: &str = "button-";
+
+fn button_index(action: &str) -> Option<usize> {
+    action.strip_prefix(BUTTON)?.parse().ok()
+}
+
 /// Notifications with the same key replace each other instead of stacking.
 pub struct Notifier {
     log: Rc<crate::log::Log>,
@@ -60,8 +67,8 @@ pub struct Notifier {
 }
 
 impl Notifier {
-    /// `on_activate` gets the key of a clicked notification.
-    pub fn new(bus: &gio::DBusConnection, log: Rc<crate::log::Log>, on_activate: impl Fn(&str) + 'static) -> Self {
+    /// `on_activate` gets the key of a clicked notification, and the index of the button if one was clicked.
+    pub fn new(bus: &gio::DBusConnection, log: Rc<crate::log::Log>, on_activate: impl Fn(&str, Option<usize>) + 'static) -> Self {
         let backend = Backend::detect();
         let ids: Rc<RefCell<HashMap<String, u32>>> = Rc::default();
         let sub = match backend {
@@ -78,7 +85,7 @@ impl Notifier {
                     move |sig| {
                         let key: Option<String> = sig.parameters.child_value(0).get();
                         if let Some(k) = key.filter(|k| map.borrow().contains_key(k)) {
-                            on_activate(&k);
+                            on_activate(&k, sig.parameters.child_value(1).str().and_then(button_index));
                         }
                     },
                 )
@@ -86,10 +93,10 @@ impl Notifier {
             Backend::Fdo => {
                 let map = ids.clone();
                 bus.subscribe_to_signal(Some(FDO_SERVICE), Some(FDO_IFACE), Some("ActionInvoked"), Some(FDO_PATH), None, gio::DBusSignalFlags::NONE, move |sig| {
-                    let Some((id, _action)) = sig.parameters.get::<(u32, String)>() else { return };
+                    let Some((id, action)) = sig.parameters.get::<(u32, String)>() else { return };
                     let key = map.borrow().iter().find(|(_, v)| **v == id).map(|(k, _)| k.clone());
                     if let Some(k) = key {
-                        on_activate(&k);
+                        on_activate(&k, button_index(&action));
                     }
                 })
             }
@@ -98,18 +105,26 @@ impl Notifier {
         Notifier { log, bus: bus.clone(), backend, ids, _sub: sub }
     }
 
-    pub fn show(&self, key: &str, summary: &str, body: &str) {
+    pub fn show(&self, key: &str, summary: &str, body: &str, buttons: &[&str], urgent: bool) {
         match self.backend {
-            Backend::Portal => self.show_portal(key, summary, body),
-            Backend::Fdo => self.show_fdo(key, summary, body),
+            Backend::Portal => self.show_portal(key, summary, body, buttons, urgent),
+            Backend::Fdo => self.show_fdo(key, summary, body, buttons, urgent),
         }
     }
 
-    fn show_portal(&self, key: &str, summary: &str, body: &str) {
+    fn show_portal(&self, key: &str, summary: &str, body: &str, buttons: &[&str], urgent: bool) {
         let n = glib::VariantDict::new(None);
         n.insert_value("title", &summary.to_variant());
         n.insert_value("body", &body.to_variant());
         n.insert_value("default-action", &portal_action(key).to_variant());
+        if urgent {
+            n.insert_value("priority", &"urgent".to_variant());
+        }
+        if !buttons.is_empty() {
+            let list: Vec<HashMap<&str, glib::Variant>> =
+                buttons.iter().enumerate().map(|(i, label)| HashMap::from([("label", label.to_variant()), ("action", format!("{BUTTON}{i}").to_variant())])).collect();
+            n.insert_value("buttons", &list.to_variant());
+        }
         let args = glib::Variant::tuple_from_iter([key.to_variant(), n.end()]);
         self.ids.borrow_mut().insert(key.to_string(), 0);
         let (bus, log) = (self.bus.clone(), self.log.clone());
@@ -120,17 +135,24 @@ impl Notifier {
         });
     }
 
-    fn show_fdo(&self, key: &str, summary: &str, body: &str) {
+    fn show_fdo(&self, key: &str, summary: &str, body: &str, buttons: &[&str], urgent: bool) {
         let replaces = *self.ids.borrow_mut().entry(key.to_string()).or_insert(0);
         let hints = glib::VariantDict::new(None);
         hints.insert_value("desktop-entry", &APP_ID.to_variant());
+        if urgent {
+            hints.insert_value("urgency", &2u8.to_variant());
+        }
+        let mut actions = vec!["default".to_string(), if key.starts_with("server:") { "Open" } else { "Open Ripples" }.to_string()];
+        for (i, label) in buttons.iter().enumerate() {
+            actions.extend([format!("{BUTTON}{i}"), label.to_string()]);
+        }
         let args = glib::Variant::tuple_from_iter([
             "Ripples".to_variant(),
             replaces.to_variant(),
             APP_ID.to_variant(),
             summary.to_variant(),
             body.to_variant(),
-            vec!["default".to_string(), if key.starts_with("server:") { "Open" } else { "Open Ripples" }.to_string()].to_variant(),
+            actions.to_variant(),
             hints.end(),
             (-1i32).to_variant(),
         ]);

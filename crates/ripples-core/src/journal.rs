@@ -59,6 +59,9 @@ CREATE TABLE IF NOT EXISTS churn (
 CREATE TABLE IF NOT EXISTS disks (path TEXT PRIMARY KEY);
 ";
 
+/// In the `local_side` column of `no_sync`.
+const SHARED: i64 = 2;
+
 const COLS: &str = "path, is_dir, l_size, l_mtime_ns, l_inode, r_etag, r_fileid, r_size, r_mtime, r_perms, hash";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -481,10 +484,19 @@ impl Journal {
 
     /// Names listed by the `.no-sync` in `dir` on one side, as last read.
     pub fn no_sync(&self, dir: &str, local_side: bool) -> Result<std::collections::HashSet<String>> {
+        self.names(dir, local_side as i64)
+    }
+
+    /// Names both sides of `dir` shared when last compared.
+    pub fn shared_names(&self, dir: &str) -> Result<std::collections::HashSet<String>> {
+        self.names(dir, SHARED)
+    }
+
+    fn names(&self, dir: &str, side: i64) -> Result<std::collections::HashSet<String>> {
         let names: Option<String> = self
             .db
             .prepare_cached("SELECT names FROM no_sync WHERE path = ?1 AND local_side = ?2")?
-            .query_row(params![dir, local_side], |r| r.get(0))
+            .query_row(params![dir, side], |r| r.get(0))
             .optional()?;
         Ok(names.map(|n| n.split('\n').map(str::to_string).collect()).unwrap_or_default())
     }
@@ -502,8 +514,16 @@ impl Journal {
     }
 
     pub fn set_no_sync(&self, dir: &str, local_side: bool, names: &std::collections::HashSet<String>) -> Result<()> {
+        self.set_names(dir, local_side as i64, names)
+    }
+
+    pub fn set_shared_names(&self, dir: &str, names: &std::collections::HashSet<String>) -> Result<()> {
+        self.set_names(dir, SHARED, names)
+    }
+
+    fn set_names(&self, dir: &str, side: i64, names: &std::collections::HashSet<String>) -> Result<()> {
         if names.is_empty() {
-            self.db.prepare_cached("DELETE FROM no_sync WHERE path = ?1 AND local_side = ?2")?.execute(params![dir, local_side])?;
+            self.db.prepare_cached("DELETE FROM no_sync WHERE path = ?1 AND local_side = ?2")?.execute(params![dir, side])?;
         } else {
             let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
             sorted.sort_unstable();
@@ -512,7 +532,7 @@ impl Journal {
                     "INSERT INTO no_sync (path, local_side, names) VALUES (?1, ?2, ?3)
                      ON CONFLICT(path, local_side) DO UPDATE SET names = excluded.names",
                 )?
-                .execute(params![dir, local_side, sorted.join("\n")])?;
+                .execute(params![dir, side, sorted.join("\n")])?;
         }
         Ok(())
     }

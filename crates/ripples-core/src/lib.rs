@@ -10,3 +10,4 @@ pub mod local;
 pub mod model;
 pub mod mounts;
 pub mod reconcile;
+pub mod shared;

@@ -81,6 +81,21 @@ pub fn scan_dir(dir: &Path) -> std::io::Result<Option<DirScan>> {
     Ok(Some(out))
 }
 
+/// How much longer until nothing has been added to or removed from `dir` and the folders in it
+/// for `settle`; None once that is so.
+pub fn unsettled(dir: &Path, settle: Duration) -> Option<Duration> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let age = std::fs::symlink_metadata(&d).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).unwrap_or_default();
+        if age < settle {
+            return Some(settle - age);
+        }
+        let inside = std::fs::read_dir(&d).into_iter().flatten().flatten();
+        stack.extend(inside.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path()));
+    }
+    None
+}
+
 pub fn hash_file(path: &Path) -> std::io::Result<u64> {
     hash_file_until(path, &AtomicBool::new(false))
 }

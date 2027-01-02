@@ -61,7 +61,7 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 
 - Global glob patterns (`*.tmp`, `node_modules`) with a built-in default list
 - Per-connection excluded folders
-- Honors `.no-sync` file per directory
+- Honors `.no-sync` file per directory; a line starting with `/ ` (such as `/ target`) applies on all your devices
 - Maximum file size limit
 
 ### Power and network
@@ -74,6 +74,7 @@ An adaptive Nextcloud sync client built for GNOME Shell and Phosh using Rust and
 
 - Optional launch at login, starting only the background service
 - Syncs in the background, with or without the window, until quit from the menu
+- Nextcloud notifications with their buttons, so you can approve a login or accept a share right from the notification
 
 ## Installing
 

@@ -73,6 +73,17 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.5.0" date="2027-01-01">
+      <description>
+        <ul>
+          <li>Notifications from Nextcloud have buttons, so a login on another device can be approved and a share accepted without opening anything</li>
+          <li>They disappear once they've been answered on another device</li>
+          <li>A line starting with "/ " in a .no-sync file applies on all your devices</li>
+          <li>Deleting a folder no longer stops because of a .no-sync file in it</li>
+          <li>The network is no longer checked for metering when pausing on metered connections is off</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.4.1" date="2026-12-28">
       <description>
         <ul>
